@@ -54,7 +54,7 @@ export const translations = {
     feat1Title: 'No More Queues',
     feat1Desc: 'Order your meals remotely without waiting in long lines',
     feat2Title: 'Order Anywhere',
-    feat2Desc: 'Place your order easily from anywhere on campus',
+    feat2Desc: 'Place your order easily and conveniently',
     feat3Title: 'Real-Time Updates',
     feat3Desc: 'Track your order progress live from kitchen to pick-up',
     feat4Title: 'Easy Payment',

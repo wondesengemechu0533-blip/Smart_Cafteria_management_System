@@ -125,7 +125,6 @@ function tr(key, fallback, vars) {
         'manager-staff-management',
         'delivery-staff',
         'settings',
-        'profile',
       ],
     },
   ];
