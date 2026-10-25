@@ -1,6 +1,7 @@
 const Category = require('../models/Category');
 const MenuItem = require('../models/MenuItem');
 const { MESSAGES, HTTP_STATUS } = require('../config/constants');
+const { respondWithError } = require('../utils/respondError');
 
 /**
  * @desc    Get all categories
@@ -40,7 +41,7 @@ exports.getAllCategories = async (req, res) => {
     });
   } catch (error) {
     console.error('❌ Get All Categories Error:', error);
-    res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ success: false, error: MESSAGES.SERVER_ERROR });
+    respondWithError(res, error, MESSAGES.SERVER_ERROR, { exposeMessage: false });
   }
 };
 

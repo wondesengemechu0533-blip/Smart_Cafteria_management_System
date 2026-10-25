@@ -1743,77 +1743,52 @@ document.addEventListener("DOMContentLoaded", () => {
                     submitServerOrderId = createdOrderId;
                     submitPhase = "payment";
                     
-                    // Try real payment first, fallback to simulation if not configured
+                    // Always send Chapa payments to the configured Chapa
+                    // environment. A simulated success would bypass the
+                    // customer's selected payment provider.
                     let checkoutUrl = null;
-                    let paymentSuccess = false;
-                    
+
                     const paymentEndpoint = "/payments/chapa/initialize";
-                    
-                    try {
-                        // Fail fast: the backend caps Chapa at ~10s, so a
-                        // 12s client timeout guarantees a quick fallback to
-                        // simulated payment instead of a long stall.
-                        const paymentResponse = await api.post(paymentEndpoint, {
-                            orderId: createdOrderId,
-                            returnUrl: `${window.location.origin}/src/pages/customer/order-tracking.html?orderId=${encodeURIComponent(createdOrderId)}`
-                        }, { timeout: 12000 });
-                        
-                        checkoutUrl = paymentResponse.data?.checkoutUrl || paymentResponse.checkoutUrl;
 
-                        if (!checkoutUrl) {
-                            throw new Error("Provider did not return a checkout URL");
-                        }
+                    // Leave time for the backend's bounded Chapa request and
+                    // its database work before returning a timeout to checkout.
+                    const paymentResponse = await api.post(paymentEndpoint, {
+                        orderId: createdOrderId,
+                        returnUrl: `${window.location.origin}/src/pages/customer/order-tracking.html?orderId=${encodeURIComponent(createdOrderId)}`
+                    }, { timeout: 35000 });
 
-                        // Remember the Chapa transaction reference so the
-                        // order-tracking page can verify payment after the
-                        // user completes checkout on Chapa's hosted page.
-                        if (paymentMethod === "CHAPA") {
-                            const txRef =
-                                paymentResponse.transactionReference ||
-                                paymentResponse.data?.transactionReference ||
-                                paymentResponse.data?.tx_ref ||
-                                "";
-                            if (txRef) {
-                                try {
-                                    localStorage.setItem(
-                                        "chapa_pending_payment",
-                                        JSON.stringify({
-                                            orderId: createdOrderId,
-                                            txRef,
-                                            paymentId:
-                                                paymentResponse.data?.paymentId ||
-                                                paymentResponse.data?.id ||
-                                                ""
-                                        })
-                                    );
-                                } catch (e) {
-                                    console.warn("Could not save pending Chapa payment:", e);
-                                }
-                            }
-                        }
-                    } catch (paymentError) {
-                        console.log('Real payment failed, trying simulation:', paymentError.message);
-                        // Fallback to simulation payment with checkout URL
-                        try {
-                            const simResponse = await api.post("/payments/simulate", {
-                                orderId: createdOrderId,
-                                method: paymentMethod,
-                                phone: customerPhone,
-                                simulationMode: 'checkout',
-                                returnUrl: `${window.location.origin}/src/pages/customer/order-tracking.html?orderId=${encodeURIComponent(createdOrderId)}`
-                            });
-                            
-                            checkoutUrl = simResponse.data?.checkoutUrl || simResponse.checkoutUrl;
-                        } catch (simError) {
-                            console.error('Simulation payment also failed:', simError);
-                            throw new Error(ct("checkout_payment_init_failed", getLang() === "am" ? "የክፍያ ማስጀመሪያ አልተሳካም። እባክዎ እንደገና ይሞክሩ።" : "Payment initialization failed. Please try again."));
-                        }
-                    }
-                    
+                    checkoutUrl = paymentResponse.data?.checkoutUrl || paymentResponse.checkoutUrl;
+
                     if (!checkoutUrl) {
-                        throw new Error(`${paymentMethod} did not return a checkout URL.`);
+                        throw new Error("Chapa did not return a checkout URL");
                     }
 
+                    // Remember the Chapa transaction reference so the
+                    // order-tracking page can verify payment after the
+                    // user completes checkout on Chapa's hosted page.
+                    const txRef =
+                        paymentResponse.transactionReference ||
+                        paymentResponse.data?.transactionReference ||
+                        paymentResponse.data?.tx_ref ||
+                        "";
+                    if (txRef) {
+                        try {
+                            localStorage.setItem(
+                                "chapa_pending_payment",
+                                JSON.stringify({
+                                    orderId: createdOrderId,
+                                    txRef,
+                                    paymentId:
+                                        paymentResponse.data?.paymentId ||
+                                        paymentResponse.data?.id ||
+                                        ""
+                                })
+                            );
+                        } catch (e) {
+                            console.warn("Could not save pending Chapa payment:", e);
+                        }
+                    }
+                    
                     // Persist the order locally so the receipt / order-tracking
                     // page can render it immediately after payment, even when
                     // no backend order-history page is open.
@@ -1914,10 +1889,23 @@ document.addEventListener("DOMContentLoaded", () => {
                         alert(error.rawMessage || error.message || ct("checkout_unable_pay", getLang() === "am" ? "ክፍያ መጀመር አልተቻለም።" : "Unable to start payment."));
                         return;
                     }
-                    // Ambiguous failure (timeout, network drop, 5xx) or a
-                    // payment-phase failure after the order exists: the order
-                    // may already be persisted, so reconcile on the tracking
-                    // page instead of risking a duplicate resubmission here.
+                    if (submitPhase === "payment") {
+                        savePendingSubmission(newOrder);
+                        const detail = error.rawMessage || error.message;
+                        alert(
+                            ct(
+                                "checkout_chapa_init_failed",
+                                getLang() === "am"
+                                    ? "ትዕዛዝዎ ተፈጥሯል፣ ግን የቻፓ ክፍያ ማስጀመር አልተቻለም። የሙከራ ቁልፉን እና የትዕዛዝ ክትትል ገጹን ይመልከቱ።"
+                                    : "Your order was created, but Chapa checkout could not be opened. Check your sandbox API key and order tracking before trying again."
+                            ) + (detail ? `\n\n${detail}` : "")
+                        );
+                        handOff(pendingTrackingUrl());
+                        return;
+                    }
+                    // For ambiguous order failures, the order may already be
+                    // persisted, so reconcile on tracking instead of risking
+                    // a duplicate resubmission here.
                     savePendingSubmission(newOrder);
                     handOff(pendingTrackingUrl());
                 } finally {

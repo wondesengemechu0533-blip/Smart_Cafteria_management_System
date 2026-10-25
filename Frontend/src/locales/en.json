@@ -1884,6 +1884,7 @@
   "status_delivered": "Delivered",
   "status_delivered_filter": "Delivered",
   "status_failed": "Failed",
+  "status_refunded": "Refunded",
   "status_history_unavailable": "Status history unavailable.",
   "status_in_preparation": "In Preparation",
   "status_in_progress": "In Progress",

@@ -154,13 +154,6 @@ const DEFAULT_SETTINGS = [
     group: 'security',
     label: 'OTP Verification on Registration',
   },
-  {
-    key: 'registration_captcha_enabled',
-    value: false,
-    type: 'boolean',
-    group: 'security',
-    label: 'CAPTCHA on Registration',
-  },
   { key: 'otp_expiry_minutes', value: 10, type: 'number', group: 'security', label: 'OTP Expiry (minutes)' },
 
   // notifications

@@ -39,6 +39,9 @@
 
         <!-- Payment Success Banner (filled by chapa-verify.js) -->
         <div id="payment-success-banner" class="hidden" style="max-width: 500px;"></div>
+        <button id="chapa-retry-payment" type="button" class="btn btn-primary" style="display:none; margin:0 auto 16px;">
+            Retry Chapa payment
+        </button>
 
         <!-- Status Header Card -->
         <section class="status-banner" id="status-banner-card">
@@ -224,7 +227,7 @@
 <script type="module" src="../../js/customer-orders-sync.js"></script>
 <script type="module" src="../../js/order-status.js?v=20261004-gps"></script>
 <script type="module" src="../../js/order-history.js"></script>
-    <script type="module" src="../../js/chapa-verify.js"></script>
+    <script type="module" src="../../js/chapa-verify.js?v=20261024-chapa-retry"></script>
     <script src="/public/assets/vendor/js/socket.io-4.7.5.min.js"></script>
 <script type="module" src="../../js/customer-realtime.js"></script>
 <!-- Live GPS map. Renders the courier marker from `delivery:location` frames and

@@ -2,6 +2,7 @@ const Category = require('../models/Category');
 const MenuItem = require('../models/MenuItem');
 const { MESSAGES, HTTP_STATUS } = require('../config/constants');
 const { logAction } = require('../utils/audit');
+const { respondWithError } = require('../utils/respondError');
 
 function toId(name) {
   const base = String(name || '')
@@ -79,7 +80,7 @@ exports.getAllCategories = async (req, res) => {
     });
   } catch (error) {
     console.error('❌ Admin Get All Categories Error:', error);
-    res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ success: false, error: MESSAGES.SERVER_ERROR });
+    respondWithError(res, error, MESSAGES.SERVER_ERROR, { exposeMessage: false });
   }
 };
 

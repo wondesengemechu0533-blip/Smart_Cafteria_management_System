@@ -74,9 +74,8 @@ exports.initializeChapaPayment = async (req, res) => {
       orderId: order._id,
       provider: PAYMENT_METHODS.CHAPA,
       status: PAYMENT_STATUS.PENDING,
-      checkoutUrl: { $ne: '' },
-    });
-    if (pendingPayment) {
+    }).sort({ createdAt: -1 });
+    if (pendingPayment?.checkoutUrl) {
       return res.status(200).json({
         success: true,
         message: 'Payment already initialized',
@@ -91,8 +90,8 @@ exports.initializeChapaPayment = async (req, res) => {
     }
 
     const user = await User.findById(req.user.id).select('name email phone');
-    const txRef = `CAF-${order.orderId}-${Date.now()}`;
-    const payment = await Payment.create({
+    const txRef = pendingPayment?.providerReference || `CAF-${order.orderId}-${Date.now()}`;
+    const payment = pendingPayment || await Payment.create({
       orderId: order._id,
       userId: req.user.id,
       cafeteriaId: order.cafeteriaId || null,
@@ -119,7 +118,10 @@ exports.initializeChapaPayment = async (req, res) => {
       customization: { title: 'Smart Cafeteria', description: `Order ${order.orderId}` },
     });
 
-    payment.checkoutUrl = response.data.checkout_url;
+    payment.checkoutUrl = response.data?.checkout_url;
+    if (!payment.checkoutUrl) {
+      throw new Error('Chapa did not return a checkout URL');
+    }
     await payment.save();
 
     await logAction({

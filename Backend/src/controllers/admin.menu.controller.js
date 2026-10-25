@@ -5,6 +5,7 @@ const StockTransaction = require('../models/StockTransaction');
 const { MESSAGES, HTTP_STATUS } = require('../config/constants');
 const { processImageValue, deleteUploadedImage } = require('../utils/imageUpload');
 const { logAction } = require('../utils/audit');
+const { respondWithError } = require('../utils/respondError');
 
 const VALID_CATEGORIES = ['breakfast', 'main-meals', 'fasting', 'beverages', 'snacks'];
 
@@ -138,7 +139,7 @@ exports.getAllMenuItems = async (req, res) => {
     });
   } catch (error) {
     console.error('❌ Admin Get Menu Items Error:', error);
-    res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ success: false, error: MESSAGES.SERVER_ERROR });
+    respondWithError(res, error, MESSAGES.SERVER_ERROR, { exposeMessage: false });
   }
 };
 

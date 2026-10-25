@@ -76,7 +76,6 @@ const SYSTEM_ADMIN_ONLY_KEYS = [
   'admin_account_enabled',
   'two_factor_enabled',
   'otp_verification_enabled',
-  'registration_captcha_enabled',
   'otp_expiry_minutes',
 
   // Platform-wide notification defaults

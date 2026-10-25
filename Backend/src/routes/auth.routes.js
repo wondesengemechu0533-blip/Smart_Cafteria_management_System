@@ -10,7 +10,6 @@ const {
   changePassword,
   resetPassword,
   logout,
-  getCaptcha,
   sendOtp,
   verifyOtpHandler,
 } = require('../controllers/auth.controller');
@@ -20,7 +19,6 @@ const {
   validateUpdateProfileInput,
 } = require('../validators/auth.validator');
 
-router.get('/captcha', getCaptcha);
 router.post('/send-otp', sendOtp);
 router.post('/verify-otp', verifyOtpHandler);
 router.post('/register', validateBody(validateRegisterInput), register);

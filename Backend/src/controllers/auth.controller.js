@@ -35,8 +35,6 @@ exports.register = async (req, res) => {
       username,
       address,
       agreedToTerms,
-      captchaId,
-      captchaAnswer,
     } = req.body;
 
     // ✅ Validate required fields (matches register.html validation)
@@ -171,20 +169,6 @@ exports.register = async (req, res) => {
     const settings = await getSettingsMap();
     const otpRequired = settings.otp_verification_enabled === true || settings.otp_verification_enabled === 'true';
 
-    // ✅ CAPTCHA (if enabled): verify BEFORE creating the account.
-    const captchaEnabled =
-      settings.registration_captcha_enabled === true || settings.registration_captcha_enabled === 'true';
-    if (captchaEnabled) {
-      const { verifyCaptcha } = require('../services/captcha.service');
-      if (!verifyCaptcha(captchaId, captchaAnswer)) {
-        return res.status(HTTP_STATUS.BAD_REQUEST).json({
-          success: false,
-          error: 'CAPTCHA verification failed. Please try again.',
-          errors: { captcha: 'CAPTCHA verification failed. Please try again.' },
-        });
-      }
-    }
-
     const userData = {
       name: name.trim(),
       email: email.toLowerCase(),
@@ -269,23 +253,6 @@ exports.register = async (req, res) => {
       success: false,
       error: MESSAGES.SERVER_ERROR,
     });
-  }
-};
-
-/**
- * @desc    Get CAPTCHA challenge (public)
- * @route   GET /api/v1/auth/captcha
- * @access  Public
- * Response: { success, captcha: { id, image, question } }
- */
-exports.getCaptcha = async (req, res) => {
-  try {
-    const { createCaptcha } = require('../services/captcha.service');
-    const captcha = createCaptcha();
-    res.status(HTTP_STATUS.OK).json({ success: true, captcha });
-  } catch (error) {
-    console.error('❌ Get Captcha Error:', error);
-    res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ success: false, error: MESSAGES.SERVER_ERROR });
   }
 };
 

@@ -124,6 +124,9 @@
       case 'COMPLETED':
         cls += ' cmp';
         break;
+      case 'REFUNDED':
+        cls += ' rfnd';
+        break;
       case 'CANCELLED':
         cls += ' cxl';
         break;
@@ -143,6 +146,7 @@
       ARRIVED: 'status_arrived',
       DELIVERED: 'admin_completed',
       COMPLETED: 'admin_completed',
+      REFUNDED: 'status_refunded',
       CANCELLED: 'admin_cancelled',
     };
     var label = labelKeyMap[s]

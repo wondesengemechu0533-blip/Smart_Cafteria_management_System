@@ -105,12 +105,32 @@ function isRefunded(order) {
   if (!order) return false;
   const payment = String(order.paymentStatus || '').toUpperCase();
   const refund = String(order.refundStatus || '').toUpperCase();
+  const status = String(order.status || '').toUpperCase();
+  const orderStatus = String(order.orderStatus || '').toUpperCase();
   return (
     payment === 'REFUNDED' ||
     refund === 'REFUNDED' ||
     refund === 'REFUND_REQUESTED' ||
-    refund === 'REFUND_PROCESSING'
+    refund === 'REFUND_PROCESSING' ||
+    status === 'REFUNDED' ||
+    orderStatus === 'REFUNDED'
   );
+}
+
+/** Mongo query for refunded or in-flight-refund orders across legacy fields. */
+function refundedQuery() {
+  return {
+    $or: [
+      { paymentStatus: { $in: ['REFUNDED', 'refunded'] } },
+      {
+        refundStatus: {
+          $in: ['REFUNDED', 'refunded', 'REFUND_REQUESTED', 'refund_requested', 'REFUND_PROCESSING', 'refund_processing'],
+        },
+      },
+      { status: { $in: ['REFUNDED', 'refunded', 'Refunded'] } },
+      { orderStatus: { $in: ['REFUNDED', 'refunded', 'Refunded'] } },
+    ],
+  };
 }
 
 /** Does this order belong in the given tab? */
@@ -212,6 +232,7 @@ module.exports = {
   bucketForOrder,
   canonicalOrderStatus,
   isRefunded,
+  refundedQuery,
   matchesBucket,
   bucketQuery,
   countByBucket,

@@ -32,17 +32,22 @@ function filterOrdersLocally(orders, filterStatus) {
     return orders.filter(order => {
         // `status` is the primary vocabulary; `orderStatus` is its
         // SCREAMING_SNAKE twin and the only one present on some legacy rows.
-        const currentStatus = String(order.status || order.orderStatus || "pending").trim().toLowerCase();
-        if (bucket === "completed") return currentStatus === "completed";
-        if (bucket === "pending") return ["pending", "preparing", "ready", "arrived", "out_for_delivery", "delivered"].includes(currentStatus);
-        if (bucket === "cancelled") return currentStatus === "cancelled";
+        const statusValues = [order.status, order.orderStatus, order.deliveryStatus]
+            .filter(Boolean)
+            .map(status => String(status).trim().toLowerCase().replace(/\s+/g, "_"));
         if (bucket === "refunded") {
             return String(order.paymentStatus || "").toUpperCase() === "REFUNDED" ||
                 String(order.refundStatus || "").toUpperCase() === "REFUNDED" ||
                 String(order.refundStatus || "").toUpperCase() === "REFUND_REQUESTED" ||
-                String(order.refundStatus || "").toUpperCase() === "REFUND_PROCESSING";
+                String(order.refundStatus || "").toUpperCase() === "REFUND_PROCESSING" ||
+                statusValues.includes("refunded");
         }
-        return true;
+        if (statusValues.some(status => ["cancelled", "canceled"].includes(status))) return bucket === "cancelled";
+        if (statusValues.some(status => ["completed", "served"].includes(status))) return bucket === "completed";
+        if (statusValues.includes("failed")) return bucket === "failed";
+        return bucket === "pending" && statusValues.some(status =>
+            ["pending", "received", "preparing", "ready", "ready_for_delivery", "picked_up", "out_for_delivery", "arrived", "delivered"].includes(status)
+        );
     });
 }
 
@@ -243,9 +248,18 @@ document.addEventListener("DOMContentLoaded", async () => {
         `;
     }
 
-    async function fetchServerOrders() {
+    async function fetchServerOrders(filterStatus) {
         try {
-            const res = await api.get("/orders/my-orders?scope=all");
+            const bucket = String(filterStatus || "all").trim().toLowerCase();
+            const serverBucket = {
+                pending: "active",
+                "in-progress": "active",
+                cancelled: "cancelled",
+                canceled: "cancelled",
+            }[bucket] || bucket;
+            const query = new URLSearchParams({ scope: "all" });
+            if (serverBucket !== "all") query.set("status", serverBucket);
+            const res = await api.get("/orders/my-orders?" + query.toString());
             const payload = res && res.data ? res.data : (res || {});
             const list = Array.isArray(payload.orders)
                 ? payload.orders
@@ -269,7 +283,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         `;
 
         // Fetch the customer's real orders from the backend.
-        const result = await fetchServerOrders();
+        const result = await fetchServerOrders(filterStatus);
 
         // A newer tab click / refresh may have superseded this request.
         if (seq !== renderSeq) return;
@@ -288,10 +302,11 @@ document.addEventListener("DOMContentLoaded", async () => {
                 return tb - ta;
             });
 
-        // Hide orders the customer explicitly cleared from their local history.
+        // A local hide list may suppress the offline cache, but never the
+        // backend's authoritative history.
         const hidden = getHiddenOrderIds();
         const orders = filterOrdersLocally(merged, filterStatus)
-            .filter(o => !hidden.has(orderRecordId(o)));
+            .filter(o => result.ok || !hidden.has(orderRecordId(o)));
 
         if (seq !== renderSeq) return;
         lastRenderedOrders = orders;
@@ -326,10 +341,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             
             let statusClass = "status-tag-progress";
             const statusKey = String(status).trim().toLowerCase();
-            if (statusKey === "completed" || statusKey === "served") statusClass = "status-tag-completed";
+            if (statusKey === "completed" || statusKey === "served" || statusKey === "refunded") statusClass = "status-tag-completed";
             if (statusKey === "cancelled" || statusKey === "canceled") statusClass = "status-tag-cancelled";
 
-            const refunded = String(order.paymentStatus || "").toUpperCase() === "REFUNDED";
+            const refunded = String(order.paymentStatus || "").toUpperCase() === "REFUNDED" ||
+                String(order.refundStatus || "").toUpperCase() === "REFUNDED" ||
+                String(order.status || order.orderStatus || "").toUpperCase() === "REFUNDED";
             const refundRequested = String(order.refundStatus || "").toUpperCase() === "REFUND_REQUESTED" ||
                                     String(order.refundStatus || "").toUpperCase() === "REFUND_PROCESSING";
             const showRefundTag = refunded || refundRequested;
@@ -337,7 +354,10 @@ document.addEventListener("DOMContentLoaded", async () => {
                 ? `<span class="status-tag" style="margin-left: 6px; padding: 4px 10px; border-radius: 20px; font-weight: 600; font-size: 0.85rem; ${refunded ? 'background: #e0e7ff; color: #4338ca;' : 'background: #fef3c7; color: #92400e;'}"><i class="fa-solid fa-rotate-left"></i> ${refunded ? 'Refunded' : 'Refund Pending'}</span>`
                 : "";
             const refundInfoLine = showRefundTag
-                ? `<div class="refund-line" style="margin-top: 6px; font-size: 0.85rem; ${refunded ? 'color: #4338ca;' : 'color: #92400e;'}"><i class="fa-solid fa-rotate-left"></i> ${refunded ? 'Refunded' : 'Refund Pending — processing by admin'}${order.refundReference ? " · Ref " + order.refundReference : ""}${order.refundedAt ? " · " + new Date(order.refundedAt).toLocaleString() : ""}</div>`
+                ? `<div class="refund-line" style="margin-top: 6px; font-size: 0.85rem; ${refunded ? 'color: #4338ca;' : 'color: #92400e;'}"><i class="fa-solid fa-rotate-left"></i> ${refunded ? 'Refunded' : 'Refund Pending — processing by admin'}${Number(order.refundAmount) > 0 ? " · " + Number(order.refundAmount).toFixed(2) + " ETB" : ""}${order.refundReference ? " · Ref " + escapeHtml(order.refundReference) : ""}${order.refundedAt ? " · " + new Date(order.refundedAt).toLocaleString() : ""}</div>`
+                : "";
+            const paymentInfoLine = order.paymentMethod || order.paymentStatus
+                ? `<div class="payment-line" style="margin-top: 6px; font-size: 0.85rem; color: #6b7280;"><i class="fa-solid fa-credit-card"></i> Payment: ${escapeHtml(order.paymentMethod || "—")} · ${escapeHtml(order.paymentStatus || "Pending")}</div>`
                 : "";
 
             const items = order.items || [];
@@ -373,6 +393,7 @@ document.addEventListener("DOMContentLoaded", async () => {
                             <small style="color: #6b7280;">Total:</small>
                             <strong>${order.totalAmount || 0} ETB</strong>
                         </div>
+                        ${paymentInfoLine}
                         ${refundInfoLine}
                     </div>
 

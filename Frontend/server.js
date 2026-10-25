@@ -3,7 +3,10 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = __dirname;
-const PORT = parseInt(process.env.PORT, 10) || 5500;
+const configuredPort = Number.parseInt(process.env.PORT, 10);
+const PORTS = Number.isInteger(configuredPort) && configuredPort > 0
+    ? [configuredPort]
+    : [5500, 5501];
 const DEFAULT_PAGE = '/src/pages/common/index.html';
 
 const MIME_TYPES = {
@@ -119,6 +122,36 @@ const server = http.createServer((req, res) => {
     });
 });
 
+const isFrontendAvailable = (port) =>
+    new Promise((resolve) => {
+        const request = http.get(
+            {
+                hostname: 'localhost',
+                port,
+                path: '/src/pages/customer/order-history.html',
+                timeout: 1500
+            },
+            (response) => {
+                let body = '';
+                response.setEncoding('utf8');
+                response.on('data', (chunk) => {
+                    body += chunk;
+                    if (body.length > 65536) response.destroy();
+                });
+                response.on('end', () => {
+                    resolve(
+                        response.statusCode === 200 &&
+                        body.includes('Order History - Cafeteria Menu') &&
+                        body.includes('order-history.js')
+                    );
+                });
+                response.on('error', () => resolve(false));
+            }
+        );
+        request.on('timeout', () => request.destroy());
+        request.on('error', () => resolve(false));
+    });
+
  // Gracefully handle stray WebSocket upgrade requests (e.g. LiveServer livereload)
 // Without this, Chrome logs "WebSocket connection to ws://.../ws failed: Page entered Back-Forward Cache"
 server.on('upgrade', (req, socket) => {
@@ -128,28 +161,39 @@ server.on('upgrade', (req, socket) => {
     socket.destroy();
 });
 
-const start = () => {
-    // The app MUST run on PORT (default 5500): the backend CORS whitelist only
-    // allows 5500/5501 and the frontend is hardcoded to talk to the backend on
-    // 5000. Do NOT fall back to a higher port silently - it breaks CORS and
-    // hides stale server instances. Fail loudly instead.
-    server.once('error', (err) => {
-        if (err.code === 'EADDRINUSE') {
-            console.error(`\n✗ Port ${PORT} is already in use.`);
-            console.error(`  The backend only allows CORS from http://localhost:5500 and http://localhost:5501.`);
-            console.error(`  Another frontend server is probably still running.`);
-            console.error(`  Fix: close the other process, or on Windows run:`);
-            console.error(`       netstat -ano | findstr :${PORT}`);
-            console.error(`       taskkill /PID <pid> /F\n`);
-        } else {
+const start = (portIndex = 0) => {
+    const port = PORTS[portIndex];
+    const onError = (err) => {
+        server.removeListener('listening', onListening);
+        if (err.code !== 'EADDRINUSE') {
             console.error('✗ Frontend startup failed:', err.message);
+            process.exitCode = 1;
+            return;
         }
-        process.exit(1);
-    });
-    server.once('listening', () => {
-        console.log(`🚀 Frontend running at: http://localhost:${PORT}`);
-    });
-    server.listen(PORT);
+
+        isFrontendAvailable(port).then((available) => {
+            if (available) {
+                console.log(`✓ Frontend is already running at: http://localhost:${port}`);
+                return;
+            }
+            if (portIndex + 1 < PORTS.length) {
+                console.warn(`Port ${port} is in use; trying http://localhost:${PORTS[portIndex + 1]} instead.`);
+                start(portIndex + 1);
+                return;
+            }
+            console.error(`\n✗ Port ${port} is already in use by another service.`);
+            console.error('  Close that service or set PORT to an available port.\n');
+            process.exitCode = 1;
+        });
+    };
+    const onListening = () => {
+        server.removeListener('error', onError);
+        console.log(`🚀 Frontend running at: http://localhost:${port}`);
+    };
+
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port);
 };
 
 start();

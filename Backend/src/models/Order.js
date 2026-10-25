@@ -255,8 +255,10 @@ const OrderSchema = new mongoose.Schema(
         'delivered',
         'failed',
         'cancelled',
+        'refunded',
         'Received',
         'Completed',
+        'REFUNDED',
       ],
       default: 'pending',
     },
@@ -288,6 +290,7 @@ const OrderSchema = new mongoose.Schema(
         'COMPLETED',
         'FAILED',
         'CANCELLED',
+        'REFUNDED',
       ],
       default: 'PENDING',
     },
@@ -478,6 +481,7 @@ OrderSchema.index({ status: 1 });
 OrderSchema.index({ orderStatus: 1 });
 OrderSchema.index({ createdAt: -1 });
 OrderSchema.index({ userId: 1 });
+OrderSchema.index({ customerPhone: 1, userId: 1 });
 OrderSchema.index({ paymentStatus: 1 });
 OrderSchema.index({ cafeteriaId: 1, createdAt: -1 });
 OrderSchema.index({ deliveryStaffAssigned: 1, orderStatus: 1 });

@@ -897,6 +897,14 @@
             });
         }
 
+        async function fetchRegistrationApi(path, options) {
+            try {
+                return await fetch("http://localhost:5000/api/v1" + path, options);
+            } catch (error) {
+                return fetch("http://127.0.0.1:5000/api/v1" + path, options);
+            }
+        }
+
         regForm.addEventListener("submit", async function (e) {
             e.preventDefault();
             regError.style.display = "none";
@@ -946,20 +954,11 @@
                     agreedToTerms: agreedToTerms
                 });
 
-                let response;
-                try {
-                    response = await fetch("http://localhost:5000/api/v1/auth/register", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: reqBody
-                    });
-                } catch (err) {
-                    response = await fetch("http://127.0.0.1:5000/api/v1/auth/register", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: reqBody
-                    });
-                }
+                const response = await fetchRegistrationApi("/auth/register", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: reqBody
+                });
 
                 const data = await response.json();
 

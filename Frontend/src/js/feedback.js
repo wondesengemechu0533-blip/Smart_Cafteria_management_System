@@ -138,13 +138,8 @@ export function getUserFeedback(userId) {
  * @returns {Array} Current user's feedback
  */
 export async function getMyFeedback() {
-    try {
-        const data = await api.get("/feedback/my");
-        return Array.isArray(data.feedback) ? data.feedback : [];
-    } catch (error) {
-        console.error("Get my feedback error:", error);
-        return [];
-    }
+    const data = await api.get("/feedback/my");
+    return Array.isArray(data.feedback) ? data.feedback : [];
 }
 
 /**
@@ -392,7 +387,18 @@ document.addEventListener("DOMContentLoaded", () => {
     async function renderPastFeedback() {
         if (!pastList) return;
         const isAm = getLang() === "am";
-        const items = (await getMyFeedback()).slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        let items;
+        try {
+            items = (await getMyFeedback()).slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        } catch (error) {
+            pastList.innerHTML = `
+                <div class="feedback-load-error" role="alert" style="color:#b91c1c; text-align:center; padding:16px 0;">
+                    <p>${escapeHtml(error.message || (isAm ? "ግምገማዎችን መጫን አልተቻለም።" : "Couldn't load your feedback."))}</p>
+                    <button type="button" id="retry-feedback-load" class="btn btn-secondary">${isAm ? "እንደገና ሞክር" : "Retry"}</button>
+                </div>`;
+            pastList.querySelector("#retry-feedback-load")?.addEventListener("click", renderPastFeedback);
+            return;
+        }
 
         if (items.length === 0) {
             pastList.innerHTML = `<p style="color:#6b7280; text-align:center; padding:16px 0;">${isAm ? "እስካሁን ምንም ግምገማ የለም። ከላይ የመጀመሪያ ግምገማዎን ያጋሩ።" : "No reviews yet. Share your first review above."}</p>`;
@@ -406,7 +412,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }).join("");
             // The staff reply. `f.reply` is supplied by GET /feedback/my - if it
             // is empty there is genuinely no reply yet, so nothing is painted.
-            const replyText = (f.reply || "").trim();
+            const replyText = typeof f.reply === "string" ? f.reply.trim() : "";
             const replyHtml = replyText
                 ? `<div style="margin-top:10px; padding:10px 12px; background:#f3f4f6; border-left:3px solid #9ca3af; border-radius:6px; font-size:13px; color:#374151; line-height:1.5;">
                        <div style="font-weight:700; margin-bottom:4px; color:#111827;">

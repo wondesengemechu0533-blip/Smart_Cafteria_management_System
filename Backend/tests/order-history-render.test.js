@@ -22,6 +22,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { isRefunded, matchesBucket, refundedQuery } = require('../src/utils/order-status');
 
 const ORDER_HISTORY_JS = path.join(__dirname, '..', '..', 'Frontend', 'src', 'js', 'order-history.js');
 
@@ -88,9 +89,26 @@ const THREE_ORDERS = [
   order('ET-3001', 'pending', 'PENDING', { paymentStatus: 'PENDING' }),
   order('ET-3002', 'Completed', 'COMPLETED'),
   order('ET-3003', 'cancelled', 'CANCELLED'),
+  order('ET-3004', 'REFUNDED', 'REFUNDED', {
+    paymentStatus: 'REFUNDED',
+    refundStatus: 'REFUNDED',
+    refundAmount: 170,
+    refundReference: 'RF-3004',
+    refundedAt: new Date('2026-10-06T09:00:00Z').toISOString(),
+  }),
+  order('ET-3005', 'REFUNDED', 'REFUNDED', {
+    paymentStatus: 'REFUNDED',
+    refundStatus: 'NOT_REQUIRED',
+    refundAmount: 170,
+  }),
 ];
 
-function buildHarness({ apiMode = 'ok', payload = { success: true, count: 0, orders: [] }, localHistory = [] } = {}) {
+function buildHarness({
+  apiMode = 'ok',
+  payload = { success: true, count: 0, orders: [] },
+  localHistory = [],
+  hiddenOrderIds = [],
+} = {}) {
   const nodes = {
     'orders-history-list': makeEl('orders-history-list'),
     'clear-history-btn': makeEl('clear-history-btn'),
@@ -103,7 +121,11 @@ function buildHarness({ apiMode = 'ok', payload = { success: true, count: 0, ord
     return el;
   });
 
-  const store = { auth_token: 'test-token', orderHistory: JSON.stringify(localHistory) };
+  const store = {
+    auth_token: 'test-token',
+    orderHistory: JSON.stringify(localHistory),
+    orderHistoryHidden: JSON.stringify(hiddenOrderIds),
+  };
   const apiCalls = [];
 
   const document_ = {
@@ -120,6 +142,7 @@ function buildHarness({ apiMode = 'ok', payload = { success: true, count: 0, ord
   const sandbox = {
     console,
     setTimeout, clearTimeout, Promise, JSON, Date, String, Number, Array, Object, Math, RegExp, Set, Map,
+    URLSearchParams,
     document: document_,
     navigator: { userAgent: 'node' },
     confirm: () => true,
@@ -140,7 +163,13 @@ function buildHarness({ apiMode = 'ok', payload = { success: true, count: 0, ord
         if (apiMode === 'unauthorized') throw Object.assign(new Error('Invalid or expired token'), { status: 401 });
         if (apiMode === 'forbidden') throw Object.assign(new Error('Account is inactive or suspended'), { status: 403 });
         if (apiMode === 'serverError') throw Object.assign(new Error('Server error'), { status: 500 });
-        return JSON.parse(JSON.stringify(payload));
+        const result = JSON.parse(JSON.stringify(payload));
+        const requestedStatus = new URL(p, 'http://localhost').searchParams.get('status');
+        if (requestedStatus && Array.isArray(result.orders)) {
+          result.orders = result.orders.filter((item) => matchesBucket(item, requestedStatus));
+          result.count = result.orders.length;
+        }
+        return result;
       },
     },
     fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
@@ -170,11 +199,11 @@ const html = (h) => h.nodes['orders-history-list'].innerHTML;
 
   /* 1. real orders render -------------------------------------------------- */
   {
-    const h = buildHarness({ apiMode: 'ok', payload: { success: true, count: 3, orders: THREE_ORDERS } });
+    const h = buildHarness({ apiMode: 'ok', payload: { success: true, count: THREE_ORDERS.length, orders: THREE_ORDERS } });
     await h.boot();
     check('renders every real order returned by the API', () => {
       const out = html(h);
-      ['ET-3001', 'ET-3002', 'ET-3003'].forEach((id) => assert.ok(out.includes(id), id + ' missing'));
+      THREE_ORDERS.forEach((item) => assert.ok(out.includes(item.orderId), item.orderId + ' missing'));
       assert.ok(!out.includes('No Past Orders Found'), 'empty state shown despite orders');
       assert.ok(out.includes('170'), 'total amount not rendered');
       assert.ok(out.includes('Pasta'), 'item name not rendered');
@@ -184,24 +213,69 @@ const html = (h) => h.nodes['orders-history-list'].innerHTML;
     });
   }
 
+  /* 1b. local "clear history" state must not hide database orders ---------- */
+  {
+    const h = buildHarness({
+      apiMode: 'ok',
+      payload: { success: true, count: 1, orders: [THREE_ORDERS[0]] },
+      hiddenOrderIds: ['ET-3001'],
+    });
+    await h.boot();
+    check('renders server orders even when their ids are in the local hide list', () => {
+      assert.ok(html(h).includes('ET-3001'), 'locally hidden server order was suppressed');
+      assert.ok(!html(h).includes('No Past Orders Found'), 'empty state shown for existing server order');
+    });
+  }
+
   /* 2. each filter tab shows its own orders -------------------------------- */
   {
-    const h = buildHarness({ apiMode: 'ok', payload: { success: true, count: 3, orders: THREE_ORDERS } });
+    const h = buildHarness({ apiMode: 'ok', payload: { success: true, count: THREE_ORDERS.length, orders: THREE_ORDERS } });
     await h.boot();
-    const expect = { all: 3, Completed: 1, Pending: 1, Cancelled: 1, Refunded: 0 };
+    const expect = { all: 5, Completed: 1, Pending: 1, Cancelled: 1, Refunded: 2 };
     for (const [filter, n] of Object.entries(expect)) {
       const tab = h.tabs.find((t) => t.getAttribute('data-filter') === filter);
       await (async () => {
         tab.dispatch('click', { type: 'click', target: tab, preventDefault() {} });
         await new Promise((r) => setTimeout(r, 25));
       })();
-      const id = { all: 'ET-3001', Completed: 'ET-3002', Pending: 'ET-3001', Cancelled: 'ET-3003', Refunded: null }[filter];
+      const id = { all: 'ET-3001', Completed: 'ET-3002', Pending: 'ET-3001', Cancelled: 'ET-3003', Refunded: 'ET-3004' }[filter];
       check(`filter "${filter}" shows ${n} order(s)`, () => {
         const cards = (html(h).match(/class="order-history-card"/g) || []).length;
         assert.strictEqual(cards, n, `${filter} rendered ${cards}: ${html(h).slice(0, 160)}`);
         if (id) assert.ok(html(h).includes(id), `${filter} missing ${id}`);
+        const serverBucket = {
+          Completed: 'completed',
+          Pending: 'active',
+          Cancelled: 'cancelled',
+          Refunded: 'refunded',
+        }[filter];
+        if (serverBucket) {
+          assert.ok(
+            h.apiCalls.includes(`/orders/my-orders?scope=all&status=${serverBucket}`),
+            `${filter} did not request its backend bucket: ${JSON.stringify(h.apiCalls)}`
+          );
+        }
+        if (filter === 'Refunded') {
+          assert.ok(html(h).includes('RF-3004'), 'refund reference missing');
+          assert.ok(html(h).includes('REFUNDED'), 'refund/payment status missing');
+          assert.ok(html(h).includes('Payment:'), 'payment details missing');
+          assert.ok(html(h).includes('ET-3005'), 'order with REFUNDED order status missing');
+          assert.ok(html(h).includes('170.00 ETB'), 'refund amount missing');
+        }
       });
     }
+
+    check('backend refunded matching includes a REFUNDED order status', () => {
+      assert.strictEqual(isRefunded({ status: 'REFUNDED' }), true);
+      assert.strictEqual(isRefunded({ orderStatus: 'REFUNDED' }), true);
+      const query = refundedQuery();
+      assert.ok(query.$or.some((clause) => clause.status && clause.status.$in.includes('REFUNDED')));
+      assert.ok(query.$or.some((clause) => clause.orderStatus && clause.orderStatus.$in.includes('REFUNDED')));
+    });
+
+    check('Refunded tab fetches the refunded bucket from the backend API', () => {
+      assert.ok(h.apiCalls.includes('/orders/my-orders?scope=all&status=refunded'), JSON.stringify(h.apiCalls));
+    });
   }
 
   /* 3. empty state ONLY after a successful empty request ------------------- */

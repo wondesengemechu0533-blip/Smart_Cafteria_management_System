@@ -1884,6 +1884,7 @@
   "status_delivered": "ደርሷል",
   "status_delivered_filter": "ደርሷል",
   "status_failed": "አልተሳካም",
+  "status_refunded": "ተመልሷል",
   "status_history_unavailable": "የሁኔታ ታሪክ አይገኝም።",
   "status_in_preparation": "በመዘጋጀት ላይ",
   "status_in_progress": "በሂደት ላይ",

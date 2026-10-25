@@ -311,7 +311,6 @@ const ADMIN_EDITABLE = {
       'login_max_attempts',
       'two_factor_enabled',
       'otp_verification_enabled',
-      'registration_captcha_enabled',
       'admin_account_enabled',
       'otp_expiry_minutes',
     ]) {

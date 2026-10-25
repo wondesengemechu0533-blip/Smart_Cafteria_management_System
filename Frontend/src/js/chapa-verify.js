@@ -12,6 +12,29 @@
 import api from "./api.js";
 
 const PENDING_KEY = "chapa_pending_payment";
+const requestedOrderId = new URLSearchParams(window.location.search).get("orderId");
+
+function matchesCurrentOrder(order) {
+    const orderId = String(order?.orderId || order?.id || "").replace(/^#/, "");
+    return Boolean(requestedOrderId && orderId === requestedOrderId.replace(/^#/, ""));
+}
+
+function updateRetryButton(order) {
+    const button = document.getElementById("chapa-retry-payment");
+    if (!button || !matchesCurrentOrder(order)) return;
+
+    const method = String(order.paymentMethod || order.payment?.method || "").toUpperCase();
+    const status = String(order.paymentStatus || order.payment?.status || "").toUpperCase();
+    button.style.display = method === "CHAPA" && status !== "PAID" ? "block" : "none";
+}
+
+function setPendingPayment(payment) {
+    try {
+        localStorage.setItem(PENDING_KEY, JSON.stringify(payment));
+    } catch (error) {
+        console.warn("Could not save pending Chapa payment:", error);
+    }
+}
 
 function getPendingPayment() {
     try {
@@ -83,6 +106,46 @@ function showSuccessBanner(transactionId, amount) {
 async function verifyChapaPayment() {
     const pageOrderId = new URLSearchParams(window.location.search).get("orderId");
     const pending = getPendingPayment();
+    const retryButton = document.getElementById("chapa-retry-payment");
+    if (retryButton) {
+        let latestOrder = null;
+        try {
+            latestOrder = JSON.parse(localStorage.getItem("latestOrder") || "null");
+        } catch (error) {
+            console.warn("Could not read the saved order for Chapa retry:", error);
+        }
+        updateRetryButton(latestOrder);
+        window.addEventListener("scos:order-live", (event) => updateRetryButton(event.detail?.order));
+        retryButton.addEventListener("click", async () => {
+            retryButton.disabled = true;
+            retryButton.textContent = "Opening Chapa...";
+            try {
+                const response = await api.post("/payments/chapa/initialize", {
+                    orderId: pageOrderId,
+                    returnUrl: `${window.location.origin}/src/pages/customer/order-tracking.html?orderId=${encodeURIComponent(pageOrderId)}`
+                }, { timeout: 35000 });
+                const checkoutUrl = response.data?.checkoutUrl || response.checkoutUrl;
+                if (!checkoutUrl) throw new Error("Chapa did not return a checkout URL");
+
+                const txRef = response.transactionReference ||
+                    response.data?.transactionReference ||
+                    response.data?.tx_ref ||
+                    "";
+                if (txRef) {
+                    setPendingPayment({
+                        orderId: pageOrderId,
+                        txRef,
+                        paymentId: response.data?.paymentId || response.data?.id || ""
+                    });
+                }
+                window.location.assign(checkoutUrl);
+            } catch (error) {
+                alert(error.rawMessage || error.message || "Could not open Chapa checkout. Please try again.");
+                retryButton.disabled = false;
+                retryButton.textContent = "Retry Chapa payment";
+            }
+        });
+    }
 
     // Only verify when this page is for the order that has a pending Chapa payment.
     if (!pending) return;
@@ -116,6 +179,7 @@ async function verifyChapaPayment() {
                     // status, so we do not force "completed" here.
                 }
                 persistOrder(orderToUpdate);
+                updateRetryButton(orderToUpdate);
             }
 
             showSuccessBanner(transactionId, amount);

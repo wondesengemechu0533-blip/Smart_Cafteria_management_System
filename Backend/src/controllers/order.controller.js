@@ -27,6 +27,7 @@ const { normalizeRole } = require('../config/roles');
 const {
   BUCKETS,
   bucketQuery,
+  refundedQuery,
   countByBucket,
 } = require('../utils/order-status');
 
@@ -644,13 +645,10 @@ exports.getAllOrders = async (
  *             utils/order-status.js. The Order History tabs used to bucket
  *             client-side against Title-Case strings that nothing writes, so
  *             Completed / In Progress / Cancelled each matched nothing.
- *   scope   - 'today' (default) | 'all'
- *             'today' keeps the historical behaviour the order tracker and
- *             customer-orders-sync.js depend on: today's orders PLUS anything
- *             still active. 'all' returns the customer's whole history, which
- *             is what an order-HISTORY tab needs - otherwise a cancelled or
- *             completed order from yesterday is not in the collection at all
- *             and the tab can never show it.
+ *   scope   - 'all' (default) | 'today'
+ *             The default returns the customer's complete history. Callers
+ *             that need the historical dashboard view can explicitly request
+ *             'today', which includes today's orders plus anything still active.
  *
  * Always returns `counts` so the tabs can render their badges from the same
  * data the list is rendered from.
@@ -658,7 +656,7 @@ exports.getAllOrders = async (
 exports.getMyOrders = async (req, res) => {
   try {
     const requestedBucket = String((req.query && req.query.status) || '').trim().toLowerCase();
-    const scope = String((req.query && req.query.scope) || 'today').trim().toLowerCase();
+    const scope = String((req.query && req.query.scope) || 'all').trim().toLowerCase();
     // The UI labels its tabs "Pending" / "In Progress" while the stored bucket
     // is `active`; accept the UI vocabulary so a caller using the visible tab
     // name does not get a 400 (or, worse, an empty tab that looks like "no
@@ -709,12 +707,39 @@ exports.getMyOrders = async (req, res) => {
       'ARRIVED',
     ];
 
-    // An explicit tab is a deliberate request to see that bucket, so the
-    // "today only" window must not apply - otherwise Completed and Cancelled
-    // would silently be empty for any order not placed today.
-    const applyTodayWindow = filterStatus === null && scope !== 'all';
+    // The full history is the default. Restrict to the dashboard's today view
+    // only when the caller explicitly asks for it; filtered tabs always query
+    // their complete bucket regardless of scope.
+    const applyTodayWindow = filterStatus === null && scope === 'today';
 
-    const filter = { userId: req.user.id };
+    // userId is the authoritative owner. A small number of historical orders
+    // were left behind when their customer account was deleted and recreated;
+    // recover those only when the stored phone matches the authenticated
+    // customer's unique phone AND the old owner no longer exists.
+    let orphanedOwnerIds = [];
+    if (req.user.phone) {
+      const candidateOwnerIds = await Order.distinct('userId', {
+        customerPhone: req.user.phone,
+        userId: { $nin: [null, req.user.id] },
+      });
+      if (candidateOwnerIds.length) {
+        const existingOwners = await User.find({ _id: { $in: candidateOwnerIds } })
+          .select('_id')
+          .lean();
+        const existingOwnerIds = new Set(existingOwners.map((owner) => String(owner._id)));
+        orphanedOwnerIds = candidateOwnerIds.filter((ownerId) => !existingOwnerIds.has(String(ownerId)));
+      }
+    }
+
+    const ownerFilter = orphanedOwnerIds.length
+      ? {
+          $or: [
+            { userId: req.user.id },
+            { userId: { $in: orphanedOwnerIds }, customerPhone: req.user.phone },
+          ],
+        }
+      : { userId: req.user.id };
+    const filter = { ...ownerFilter };
 
     const clauses = [];
     if (applyTodayWindow) {
@@ -723,12 +748,7 @@ exports.getMyOrders = async (req, res) => {
       clauses.push({ orderStatus: { $in: ACTIVE_ORDER_STATUSES } });
     }
     if (filterStatus === 'refunded') {
-      clauses.push({
-        $or: [
-          { paymentStatus: 'REFUNDED' },
-          { refundStatus: { $in: ['REFUNDED', 'REFUND_REQUESTED', 'REFUND_PROCESSING'] } },
-        ],
-      });
+      clauses.push(refundedQuery());
     } else if (filterStatus) {
       const bucketClause = bucketQuery(filterStatus);
       if (bucketClause) clauses.push(bucketClause);
@@ -757,7 +777,7 @@ exports.getMyOrders = async (req, res) => {
     // report the size of its own slice and the "All" tab would report nothing.
     let countsSource = orders;
     if (filterStatus) {
-      const countsFilter = { userId: req.user.id };
+      const countsFilter = { ...ownerFilter };
       const countClauses = [];
       if (applyTodayWindow) {
         countClauses.push({ createdAt: { $gte: todayStart } });

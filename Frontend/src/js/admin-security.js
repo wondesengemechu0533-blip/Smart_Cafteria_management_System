@@ -3,7 +3,7 @@
  * SMART CAFETERIA ORDERING SYSTEM - SYSTEM SECURITY POLICY
  * ==========================================================================
  * The System-Admin-only surface for the system-wide security and access
- * policy (session timeout, login attempts, 2FA requirement, OTP / CAPTCHA on
+ * policy (session timeout, login attempts, 2FA requirement, OTP on
  * registration).
  *
  * These are the `security` group settings, which the backend reserves for the
@@ -84,7 +84,6 @@
     $('loginMaxAttempts').value = map.login_max_attempts ?? 5;
     $('twoFactorPolicy').checked = map.two_factor_enabled === true;
     $('otpVerificationEnabled').checked = map.otp_verification_enabled === true;
-    $('registrationCaptchaEnabled').checked = map.registration_captcha_enabled === true;
     $('adminAccountEnabled').checked = map.admin_account_enabled !== false;
     $('otpExpiryMinutes').value = map.otp_expiry_minutes ?? 10;
     repaintToggles();
@@ -123,7 +122,6 @@
         ['login_max_attempts', num('loginMaxAttempts', 5)],
         ['two_factor_enabled', chk('twoFactorPolicy')],
         ['otp_verification_enabled', chk('otpVerificationEnabled')],
-        ['registration_captcha_enabled', chk('registrationCaptchaEnabled')],
         ['admin_account_enabled', chk('adminAccountEnabled')],
         ['otp_expiry_minutes', num('otpExpiryMinutes', 10)],
       ];
