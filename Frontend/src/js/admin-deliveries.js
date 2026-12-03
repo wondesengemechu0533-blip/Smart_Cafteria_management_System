@@ -22,6 +22,7 @@ function __registerLangChange(fn) {
     ARRIVED: "status_arrived",
     DELIVERED: "status_delivered",
     COMPLETED: "status_completed",
+    REASSIGNMENT_REQUIRED: "status_reassignment_required",
     CANCELLED: "status_cancelled"
   };
 
@@ -47,11 +48,13 @@ function __registerLangChange(fn) {
     ARRIVED: "badge-delivered",
     DELIVERED: "badge-delivered",
     COMPLETED: "badge-completed",
+    REASSIGNMENT_REQUIRED: "badge-cancelled",
     CANCELLED: "badge-cancelled"
   };
 
   var activeOrders = [];
   var deliveredOrders = [];
+  var deliveryStats = null;
   var deliveryStaff = [];
   var currentFilter = "ALL";
   // Latest live GPS point per orderId received via Socket.IO
@@ -280,6 +283,54 @@ function __registerLangChange(fn) {
     return null;
   }
 
+  function applyDeliverySummary(summary) {
+    if (!summary || !summary.orderId) return false;
+    var orderId = String(summary.orderId);
+    var current = findOrder(orderId);
+    if (!current) return false;
+    var updated = Object.assign({}, current, summary);
+    var metricFor = function (order) {
+      var orderStatus = normalizeStatus(order.status);
+      var deliveryStatus = normalizeStatus(order.deliveryStatus || order.status);
+      if (orderStatus === "READY" || orderStatus === "READY_FOR_DELIVERY") return "ready";
+      if (deliveryStatus === "OUT_FOR_DELIVERY") return "outForDelivery";
+      if (deliveryStatus === "DELIVERED" || deliveryStatus === "COMPLETED") return "delivered";
+      return null;
+    };
+    var previousMetric = metricFor(current);
+    var nextMetric = metricFor(updated);
+    if (deliveryStats && previousMetric !== nextMetric) {
+      if (previousMetric) deliveryStats[previousMetric] = Math.max(0, (Number(deliveryStats[previousMetric]) || 0) - 1);
+      if (nextMetric) deliveryStats[nextMetric] = (Number(deliveryStats[nextMetric]) || 0) + 1;
+      var statIds = {
+        ready: "statReady",
+        outForDelivery: "statOutForDelivery",
+        delivered: "statDelivered",
+      };
+      [previousMetric, nextMetric].forEach(function (metric) {
+        var stat = metric && document.getElementById(statIds[metric]);
+        if (stat) stat.textContent = deliveryStats[metric];
+      });
+    }
+    var status = normalizeStatus(updated.deliveryStatus || updated.status);
+    var terminal = status === "COMPLETED" || status === "CANCELLED" || status === "FAILED";
+    activeOrders = activeOrders.filter(function (order) {
+      return String(order.orderId) !== orderId;
+    });
+    deliveredOrders = deliveredOrders.filter(function (order) {
+      return String(order.orderId) !== orderId;
+    });
+    if (terminal) deliveredOrders.unshift(updated);
+    else activeOrders.unshift(updated);
+    renderActive();
+    renderCompleted();
+    return true;
+  }
+
+  function applyActionResponse(response) {
+    if (!applyDeliverySummary(response && (response.order || response.delivery))) loadAll();
+  }
+
   async function openLiveMonitor(orderId) {
     var modal = document.getElementById("liveTrackModal");
     var body = document.getElementById("liveTrackBody");
@@ -357,7 +408,8 @@ function __registerLangChange(fn) {
   }
 
   function liveTrackButton(order) {
-    var s = normalizeStatus(order.status);
+    var deliveryState = normalizeStatus(order.deliveryStatus);
+    var s = deliveryState === "REASSIGNMENT_REQUIRED" ? deliveryState : normalizeStatus(order.status);
     var trackable = s === "PICKED_UP" || s === "OUT_FOR_DELIVERY" || s === "ARRIVED";
     var hasFix = !!(order.currentLocation || order.deliveryLocation);
     // Only offered for a delivery that is actually moving (or already has a
@@ -439,11 +491,11 @@ function __registerLangChange(fn) {
   async function loadStats() {
     try {
       var res = await window.AdminAPI.get("/deliveries/stats");
-      var stats = res.stats || {};
-      document.getElementById("statReady").textContent = stats.ready || 0;
-      document.getElementById("statOutForDelivery").textContent = stats.outForDelivery || 0;
-      document.getElementById("statDelivered").textContent = stats.delivered || 0;
-      document.getElementById("statUnassigned").textContent = stats.unassigned || 0;
+      deliveryStats = res.stats || {};
+      document.getElementById("statReady").textContent = deliveryStats.ready || 0;
+      document.getElementById("statOutForDelivery").textContent = deliveryStats.outForDelivery || 0;
+      document.getElementById("statDelivered").textContent = deliveryStats.delivered || 0;
+      document.getElementById("statUnassigned").textContent = deliveryStats.unassigned || 0;
     } catch (e) {
       console.warn("Could not load delivery stats:", e.message);
     }
@@ -660,7 +712,7 @@ function __registerLangChange(fn) {
     try {
       var res = await window.AdminAPI.patch("/deliveries/" + encodeURIComponent(orderId) + "/assign", { deliveryStaffId: staffId });
       window.AdminToast.success(res.message || tr('admin_delivery_staff_assigned', 'Delivery staff assigned.'));
-      loadAll();
+      applyActionResponse(res);
     } catch (e) {
       window.AdminToast.error(e.message);
     }
@@ -671,7 +723,7 @@ function __registerLangChange(fn) {
     try {
       var res = await window.AdminAPI.patch("/deliveries/" + encodeURIComponent(orderId) + "/out-for-delivery", {});
       window.AdminToast.success(res.message || tr('admin_out_for_delivery_done', 'Order marked out for delivery.'));
-      loadAll();
+      applyActionResponse(res);
     } catch (e) {
       window.AdminToast.error(e.message);
     }
@@ -687,7 +739,7 @@ async function markArrived(orderId) {
   try {
     var res = await window.AdminAPI.patch("/deliveries/" + encodeURIComponent(orderId) + "/arrived", {});
     window.AdminToast.success(res.message || tr('admin_arrived_done', 'Order marked as arrived.'));
-    loadAll();
+    applyActionResponse(res);
   } catch (e) {
     window.AdminToast.error(e.message);
   }
@@ -725,7 +777,7 @@ async function markDelivered(orderId) {
       { isManagerOverride: true, overrideReason: String(reason).trim() }
     );
     window.AdminToast.success(res.message || tr('admin_delivered_done', 'Order marked as delivered.'));
-    loadAll();
+    applyActionResponse(res);
   } catch (e) {
     window.AdminToast.error(e.message);
   }
@@ -739,7 +791,7 @@ async function markCompleted(orderId) {
   try {
     var res = await window.AdminAPI.patch("/deliveries/" + encodeURIComponent(orderId) + "/complete", {});
     window.AdminToast.success(res.message || tr('admin_completed_done', 'Order marked as completed.'));
-    loadAll();
+    applyActionResponse(res);
   } catch (e) {
     window.AdminToast.error(e.message);
   }
@@ -1220,65 +1272,62 @@ async function markCompleted(orderId) {
   }
 
   function setupSocket() {
-    if (!window.io || typeof window.io !== "function") return;
-    var token = localStorage.getItem("auth_token");
-    var socket;
-    try {
-      socket = window.io(window.SOCKET_URL || undefined, {
-        transports: ["websocket", "polling"],
-        auth: token ? { token: token } : undefined
+    var bound = false;
+    function bindSharedSocket() {
+      var client = window.ScosSocketBridge;
+      if (bound) return true;
+      if (!client || typeof client.on !== "function") return false;
+      bound = true;
+      var token = localStorage.getItem("auth_token");
+      if (token) client.connect(token);
+      // Used only to join/leave the authorized GPS room for the open monitor.
+      monitorSocket = client.socket;
+      client.on("connect", function () {
+        monitorSocket = client.socket;
+        // A reconnect drops every room on the server side, so re-join whatever
+        // the manager was watching. Without this the monitor silently freezes.
+        paintMonitorConnection();
+        subscribeMonitorSocket();
       });
-    } catch (e) {
-      return;
-    }
-    // Exposed to the live monitor, which joins one order's authorized GPS room.
-    monitorSocket = socket;
-    socket.on("connect", function () {
-      socket.emit("join:admin", {});
-      socket.emit("join:delivery", {});
-      // A reconnect drops every room on the server side, so re-join whatever the
-      // manager was watching. Without this the monitor silently freezes.
-      paintMonitorConnection();
-      subscribeMonitorSocket();
-    });
-    socket.on("disconnect", function () { paintMonitorConnection(); });
-    ["delivery:new", "delivery:assigned", "order:status", "delivery:issue", "delivery:staff"].forEach(function (event) {
-      socket.on(event, function () {
+      client.on("disconnect", function () { paintMonitorConnection(); });
+      ["delivery:new", "delivery:assigned", "delivery:issue", "delivery:staff"].forEach(function (event) {
+        client.on(event, function () {
+          loadAll();
+        });
+      });
+      client.on("order:status", function (summary) {
+        if (!applyDeliverySummary(summary)) loadAll();
+      });
+      // Live GPS fixes for active deliveries are sent to the admin room.
+      client.on("delivery:location", function (point) {
+        applyLiveGps(point);
+        onMonitorFrame(point);
+      });
+      client.on("delivery:emergency", function (em) {
+        if (!em) return;
+        emergencies = [em].concat(emergencies.filter(function (e) { return e.id !== em.id; }));
+        setActiveEmergency(em);
         loadAll();
       });
-    });
-    // Live GPS fixes for active deliveries (server broadcasts to the 'admin'
-    // room after each saved location; payload: orderId, deliveryStaffId,
-    // latitude, longitude, accuracy, updatedAt/timestamp, distanceToCustomerKm,
-    // nearCustomer).
-    socket.on("delivery:location", function (point) {
-      applyLiveGps(point);
-      onMonitorFrame(point);
-    });
-    // A rider pressed SOS. Show the banner + alarm immediately rather than
-    // waiting for the next poll.
-    socket.on("delivery:emergency", function (em) {
-      if (!em) return;
-      emergencies = [em].concat(emergencies.filter(function (e) { return e.id !== em.id; }));
-      setActiveEmergency(em);
-      loadAll();
-    });
-    socket.on("delivery:emergency:ack", function (em) {
-      if (!em) return;
-      emergencies = emergencies.map(function (e) { return e.id === em.id ? em : e; });
-      if (activeEmergency && activeEmergency.id === em.id) {
-        // Acknowledging does not resolve: the banner stays until resolved.
-        activeEmergency = em;
-        showEmergencyBanner(em);
-      }
-      loadAll();
-    });
-    socket.on("delivery:emergency:resolved", function (em) {
-      if (!em) return;
-      emergencies = emergencies.map(function (e) { return e.id === em.id ? em : e; });
-      if (activeEmergency && activeEmergency.id === em.id) setActiveEmergency(null);
-      loadAll();
-    });
+      client.on("delivery:emergency:ack", function (em) {
+        if (!em) return;
+        emergencies = emergencies.map(function (e) { return e.id === em.id ? em : e; });
+        if (activeEmergency && activeEmergency.id === em.id) {
+          activeEmergency = em;
+          showEmergencyBanner(em);
+        }
+        loadAll();
+      });
+      client.on("delivery:emergency:resolved", function (em) {
+        if (!em) return;
+        emergencies = emergencies.map(function (e) { return e.id === em.id ? em : e; });
+        if (activeEmergency && activeEmergency.id === em.id) setActiveEmergency(null);
+        loadAll();
+      });
+      return true;
+    }
+    if (bindSharedSocket()) return;
+    window.addEventListener("scos:socket-bridge-ready", bindSharedSocket, { once: true });
   }
 
   document.addEventListener("DOMContentLoaded", function () {

@@ -134,7 +134,7 @@ const OrderSchema = new mongoose.Schema(
     },
     deliveryAcceptanceStatus: {
       type: String,
-      enum: ['PENDING_ACCEPTANCE', 'ACCEPTED', 'DECLINED'],
+      enum: ['PENDING_ACCEPTANCE', 'ACCEPTED', 'DECLINED', 'REASSIGNMENT_REQUIRED'],
       default: 'PENDING_ACCEPTANCE',
     },
     deliveryAcceptedAt: {

@@ -741,7 +741,7 @@ exports.sendOrderToDelivery = async (req, res) => {
           justAssigned = true;
           break;
         }
-        // A guard refused (capacity, state, cafeteria). Try the next rider; if
+        // A guard refused (state, cafeteria). Try the next rider; if
         // none of them can take it, the announcement below still goes out so
         // the order is never silently dropped.
         console.warn(`⚠️ Auto-dispatch skipped ${candidate.name} for order #${orderId}: ${outcome.error}`);

@@ -298,7 +298,7 @@ function setupSocket() {
     // A run can reach a terminal state while this page is open (the courier
     // completes it from the Active Deliveries page in another tab), so refresh
     // the history rows rather than showing a stale list.
-    ["delivery:completed", "delivery:failed", "delivery:cancelled", "order:status"].forEach((event) => {
+    ["delivery:completed", "delivery:failed", "delivery:cancelled"].forEach((event) => {
         socketClient.on(event, () => loadHistory());
     });
     try {

@@ -82,6 +82,7 @@ function tr(key, fallback, vars) {
     REFUND_COMPLETED: 'Refund Completed',
     REFUND_CONFIRMED: 'Refund Confirmed',
     REFUND_FAILED: 'Refund Failed',
+    DELIVERY_CLAIMED: 'Delivery Claimed',
     DELIVERY_ASSIGNED: 'Delivery Assigned',
     DELIVERY_ACCEPTED: 'Delivery Accepted',
     DELIVERY_PICKED_UP: 'Delivery Picked Up',

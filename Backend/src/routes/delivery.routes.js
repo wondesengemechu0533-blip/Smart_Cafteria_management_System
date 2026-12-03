@@ -228,7 +228,8 @@ router.patch('/:id/arrived', authorize(...STAFF_OR_MANAGEMENT), deliveryControll
 
 /**
  * @route   PATCH /api/v1/deliveries/:id/delivered
- * @desc    Handed over (ARRIVED -> DELIVERED). Requires proof of delivery:
+ * @desc    Complete delivery after recording handover (ARRIVED -> DELIVERED -> COMPLETED).
+ *          Requires proof of delivery:
  *          a proof photo, a verified customer OTP, or a manager override.
  * @body    { proofPhoto?, proofNote?, otp?, overrideReason? }
  */
@@ -236,9 +237,8 @@ router.patch('/:id/delivered', authorize(...STAFF_OR_MANAGEMENT), deliveryContro
 
 /**
  * @route   PATCH /api/v1/deliveries/:id/complete
- * @desc    Close out a handed-over delivery (DELIVERED -> COMPLETED). This is
- *          the step that finalises the order. No extra proof is needed: the
- *          proof was already demanded by /:id/delivered.
+ * @desc    Legacy close-out endpoint. New clients finalize automatically from
+ *          /:id/delivered once proof is accepted.
  * @body    { reason? }
  */
 router.patch('/:id/complete', authorize(...STAFF_OR_MANAGEMENT), deliveryController.markCompleted);

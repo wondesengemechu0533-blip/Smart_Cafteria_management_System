@@ -237,9 +237,22 @@ async function main() {
     promptCount === stillDenied, `promptCount=${promptCount}`);
   record("Retry while still denied stays blocked", gpsTracker.getState("ORD-3").blocked === true);
 
+  // The Permissions API listener belongs to PermissionStatus, not
+  // navigator.permissions. Changing the site setting must be noticed live.
+  gpsTracker.watchPermissionChanges();
+  await wait(10);
+  record("permission watcher attaches to PermissionStatus",
+    permissionListeners.length > 0, `listeners=${permissionListeners.length}`);
+
   // User flips the site setting to Allow.
   permissionState = PERMISSION_STATE.GRANTED;
   watchBehaviour = "fix";
+  permissionListeners.forEach((listener) => listener());
+  await wait(20);
+  record("allowing location keeps Retry available until it is pressed",
+    gpsTracker.getState("ORD-3").blocked === true,
+    `ui=${gpsTracker.uiStatus("ORD-3")}`);
+
   await gpsTracker.retryAfterPermissionChange("ORD-3");
   await wait(30);
   record("Retry after allowing in site settings starts tracking",

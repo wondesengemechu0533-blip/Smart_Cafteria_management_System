@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Order = require('../models/Order');
 const Notification = require('../models/Notification');
 const { MESSAGES, HTTP_STATUS } = require('../config/constants');
+const { getEthiopiaDayRange, getShiftDisplayStatus } = require('../utils/kitchenShifts');
 
 // ============================================================
 // KITCHEN SHIFT MANAGEMENT (Admin & Kitchen)
@@ -398,6 +399,7 @@ exports.getCurrentShift = async (req, res) => {
     const staffId = req.user.id;
     const now = new Date();
     const OPEN = ['scheduled', 'active'];
+    const { parts: today, start: dayStart, end: dayEnd } = getEthiopiaDayRange(now);
 
     // WHY this is a ladder and not one query:
     //
@@ -415,42 +417,40 @@ exports.getCurrentShift = async (req, res) => {
     // actually asking ("which shift am I on?").
     const pop = 'staffId';
 
-    // 1. The shift being worked right now.
-    const inProgress = await KitchenShift.findOne({
-      staffId,
-      status: { $in: OPEN },
-      startTime: { $lte: now },
-      $or: [{ endTime: null }, { endTime: { $gt: now } }],
-    }).sort({ startTime: -1 }).populate(pop, 'name email phone');
-
-    // 2. Clocked in without a clock-out - the window may be stale, the badge is
-    //    not, so it wins over the next one due.
+    // An explicit clock-in is recorded by the staff member, not inferred from
+    // the current time or shift window.
     const clockedIn = await KitchenShift.findOne({
       staffId,
       clockInTime: { $ne: null },
       clockOutTime: null,
     }).sort({ clockInTime: -1 }).populate(pop, 'name email phone');
 
-    // 3. The next one due.
+    const inTimeWindow = await KitchenShift.findOne({
+      staffId,
+      startTime: { $lte: now },
+      endTime: { $gt: now },
+    }).sort({ startTime: -1 }).populate(pop, 'name email phone');
+
+    // Otherwise select the next scheduled shift, falling back to the most
+    // recent row. Time is used only to choose a record, never to change status.
     const next = await KitchenShift.findOne({
       staffId,
       status: { $in: OPEN },
       startTime: { $gt: now },
     }).sort({ startTime: 1 }).populate(pop, 'name email phone');
 
-    // 4. The most recent finished one, so the card can explain the gap instead
-    //    of rendering as though no shift ever existed.
+    // Keep a record available for callers even if there is no upcoming shift.
     const last = await KitchenShift.findOne({ staffId })
       .sort({ startTime: -1 }).populate(pop, 'name email phone');
 
-    const shift = clockedIn || inProgress || next || last;
+    const shift = clockedIn || inTimeWindow || next || last;
     // String comparison rather than _id.equals(): the rung that answered may be
     // a lean/plain object whose id is not an ObjectId, and `.equals` is a method
     // that only exists on one.
     const sameId = (a, b) => Boolean(a && b) && String(a._id) === String(b._id);
     const reason = shift
       ? (sameId(shift, clockedIn) ? 'clocked_in'
-        : sameId(shift, inProgress) ? 'in_progress'
+        : sameId(shift, inTimeWindow) ? 'live'
         : sameId(shift, next) ? 'upcoming'
         : 'last')
       : 'none';
@@ -489,25 +489,24 @@ exports.getCurrentShift = async (req, res) => {
     // renders one shift hides two thirds of the working day. This is resolved
     // HERE rather than in the browser because only the server knows which
     // account is asking - /kitchen-staff/shifts returns EVERY cook's shifts,
-    // so grouping it client-side showed four of each. The day is chosen from
-    // the shift selected above, falling back to today.
-    const focusDay = shift.startTime
-      ? new Date(shift.startTime)
-      : new Date();
-    const dayStart = new Date(focusDay);
-    dayStart.setHours(0, 0, 0, 0);
-    const dayEnd = new Date(focusDay);
-    dayEnd.setHours(23, 59, 59, 999);
-
+    // so grouping it client-side showed four of each. Always return today's
+    // three fixed shifts, even after their scheduled times have passed.
     const SHIFT_TYPE_ORDER = ['morning', 'afternoon', 'evening', 'night', 'custom'];
     const dayRows = await KitchenShift.find({
       staffId,
-      startTime: { $gte: dayStart, $lte: dayEnd },
+      startTime: { $gte: dayStart, $lt: dayEnd },
     })
       .populate(pop, 'name email phone')
       .lean();
 
-    dayRows.sort((a, b) => {
+    const defaultShiftTypes = new Set(['morning', 'afternoon', 'evening']);
+    const todayByType = new Map();
+    dayRows.forEach((row) => {
+      const type = String(row.shiftType || '').toLowerCase();
+      if (defaultShiftTypes.has(type) && !todayByType.has(type)) todayByType.set(type, row);
+    });
+    const todayShifts = Array.from(todayByType.values());
+    todayShifts.sort((a, b) => {
       const ai = SHIFT_TYPE_ORDER.indexOf(String(a.shiftType || '').toLowerCase());
       const bi = SHIFT_TYPE_ORDER.indexOf(String(b.shiftType || '').toLowerCase());
       if (ai !== bi) return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi);
@@ -517,10 +516,14 @@ exports.getCurrentShift = async (req, res) => {
     res.status(HTTP_STATUS.OK).json({
       success: true,
       shift: formatShift(shift),
-      dayShifts: dayRows.map(formatShift),
+      dayShifts: todayShifts.map((row) => ({
+        ...formatShift(row),
+        operationalStatus: row.status,
+        status: getShiftDisplayStatus(row, now),
+      })),
       // Local calendar day (toISOString() would shift local midnight back a
       // day in positive-offset timezones like UTC+3).
-      day: `${dayStart.getFullYear()}-${String(dayStart.getMonth() + 1).padStart(2, '0')}-${String(dayStart.getDate()).padStart(2, '0')}`,
+      day: `${today.year}-${String(today.month).padStart(2, '0')}-${String(today.day).padStart(2, '0')}`,
       reason,
     });
   } catch (error) {

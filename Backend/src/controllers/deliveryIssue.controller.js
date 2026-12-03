@@ -762,7 +762,7 @@ async function assertIssueCafeteria(req) {
 /**
  * Hand the delivery to a different delivery person. Delegates to the delivery
  * controller's normal assignment pipeline, so the cafeteria isolation check,
- * the ACTIVE-staff check, the capacity guard, the new courier's acceptance
+ * the ACTIVE-staff check, the new courier's acceptance
  * requirement and every notification stay in one place.
  *
  * The issue itself stays open - the new courier is the one who has to take it

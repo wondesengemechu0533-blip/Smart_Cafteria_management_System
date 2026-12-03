@@ -48,7 +48,8 @@ export function statusLabel(s) {
         preparing: "Preparing",
         cancelled: "Cancelled",
         pending_acceptance: "Awaiting Acceptance",
-        declined: "Declined"
+        declined: "Declined",
+        reassignment_required: "Finding Another Delivery Staff Member"
     };
     return map[n] || s || "—";
 }
@@ -116,28 +117,21 @@ export function deliveryPhone(order) {
     return info.phone || order.customerPhone || "";
 }
 
-export function deliveryCoords(order) {
-    const info = order.deliveryInfo || {};
-    const lat = Number(info.latitude);
-    const lng = Number(info.longitude);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return "";
-    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return "";
-    return lat.toFixed(6) + ", " + lng.toFixed(6);
-}
-
-export function navDestination(order) {
-    const info = order.deliveryInfo || {};
-    const lat = Number(info.latitude);
-    const lng = Number(info.longitude);
-    if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
-        return lat + "," + lng;
-    }
-    return info.deliveryAddress || [info.subCity, info.location].filter(Boolean).join(", ") || "";
-}
-
 export function navUrl(order) {
-    const dest = navDestination(order);
-    return dest ? "https://www.google.com/maps/dir/?api=1&destination=" + encodeURIComponent(dest) : "";
+    const info = order && order.deliveryInfo ? order.deliveryInfo : {};
+    const latitude = Number(info.latitude);
+    const longitude = Number(info.longitude);
+    const destination =
+        Number.isFinite(latitude) &&
+        latitude >= -90 && latitude <= 90 &&
+        Number.isFinite(longitude) &&
+        longitude >= -180 && longitude <= 180 &&
+        (latitude !== 0 || longitude !== 0)
+            ? `${latitude},${longitude}`
+            : deliveryAddress(order);
+    return destination && destination !== "—"
+        ? "https://www.google.com/maps/dir/?api=1&destination=" + encodeURIComponent(destination)
+        : "";
 }
 
 /**

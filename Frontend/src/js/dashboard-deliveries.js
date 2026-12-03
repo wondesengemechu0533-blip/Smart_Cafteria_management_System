@@ -362,37 +362,23 @@
   }
 
   function setupSocket() {
-    // Prefer the shared bridge client when the page loaded it, otherwise talk
-    // to the Socket.IO server directly exactly like admin-deliveries.js does.
-    var listen = function (target) {
+    var bound = false;
+    function bindSharedSocket() {
+      var client = window.ScosSocketBridge;
+      if (bound) return true;
+      if (!client || typeof client.on !== "function") return false;
+      bound = true;
       ["delivery:new", "delivery:assigned", "delivery:retried", "delivery:unassigned", "order:status", "delivery:staff"]
         .forEach(function (event) {
-          target.on(event, function () { load(); });
+          client.on(event, function () { load(); });
         });
-    };
-
-    if (window.socketClient && typeof window.socketClient.on === "function") {
-      listen(window.socketClient);
-      return;
-    }
-    if (typeof window.io !== "function") return; // socket optional; polling covers it
-
-    try {
+      client.on("connect", function () { load(); });
       var token = localStorage.getItem("auth_token") || localStorage.getItem("token") || "";
-      var socket = window.io(window.SOCKET_URL || undefined, {
-        auth: { token: token },
-        transports: ["websocket", "polling"],
-      });
-      if (!socket) return;
-      listen(socket);
-      socket.on("connect", function () {
-        socket.emit("join:admin", {});
-        socket.emit("join:delivery", {});
-        load();
-      });
-    } catch (e) {
-      // A missing socket only costs live updates; the poll still refreshes.
+      if (token) client.connect(token);
+      return true;
     }
+    if (bindSharedSocket()) return;
+    window.addEventListener("scos:socket-bridge-ready", bindSharedSocket, { once: true });
   }
 
   function init() {

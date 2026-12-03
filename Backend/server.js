@@ -265,13 +265,17 @@ const start = async () => {
     console.log(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
 
     console.log('🔌 Connecting to MongoDB...');
-    await connectDatabase();
+    const dbReady = await connectDatabase();
 
-    console.log('⚙️  Initializing settings...');
-    await ensureDefaultSettings();
-    await ensureDefaultCategories();
-    await ensureDefaultKitchenShifts();
-    await ensureDefaultCafeteria();
+    if (dbReady) {
+      console.log('⚙️  Initializing settings...');
+      await ensureDefaultSettings();
+      await ensureDefaultCategories();
+      await ensureDefaultKitchenShifts();
+      await ensureDefaultCafeteria();
+    } else {
+      console.warn('⚠️  Skipping default data initialization because MongoDB is unavailable.');
+    }
 
     // The backend MUST always run on the configured PORT (default 5000)
     // because the frontend API client is hardcoded to it. Do NOT fall

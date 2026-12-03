@@ -94,7 +94,6 @@ function tr(key, fallback, vars) {
         'users',
         'cafeterias',
         'settings',
-        'profile',
         'security',
         'reports',
         'activity',

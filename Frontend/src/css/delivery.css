@@ -156,15 +156,6 @@
 .btn-pickup:hover { background: #6d28d9; }
 .btn-done { background: #16a34a; color: #fff; }
 .btn-done:hover { background: #15803d; }
-.btn-nav {
-  background: #0284c7;
-  color: #fff;
-  text-decoration: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.btn-nav:hover { background: #0369a1; color: #fff; }
 .btn-disabled { background: #e2e8f0; color: #94a3b8; cursor: not-allowed; }
 
 /* -------- SOS / emergency ---------------------------------------------------
@@ -545,6 +536,9 @@ body.dark-theme .gps-help-steps {
 
 /* Per-delivery live map inside the GPS panel. Sized down from the customer
    tracker's map because a courier card can be one of several on screen. */
+.d-gps-map-wrap {
+  position: relative;
+}
 .d-gps-map {
   margin-top: 10px;
   width: 100%;
@@ -554,6 +548,19 @@ body.dark-theme .gps-help-steps {
   border: 1px solid #e2e8f0;
   background: #e9ecef;
   z-index: 1;
+}
+.d-gps-map-controls {
+  position: absolute;
+  top: 18px;
+  right: 8px;
+  z-index: 500;
+  display: flex;
+  gap: 6px;
+}
+.d-gps-map-controls .btn-action {
+  padding: 7px 11px;
+  font-size: 0.8rem;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
 }
 body.dark-theme .d-gps-map {
   filter: brightness(0.82) contrast(1.05);

@@ -189,9 +189,8 @@ export function syncDashboardMaps(orders, trackState) {
     // Leaving the map div empty looked like a broken dashboard, so degrade
     // honestly instead: with a courier fix, still draw a map centred on the
     // rider plus the cafeteria; without one, explain why there is no map. The
-    // address + Navigate button above keep working either way, and a later
-    // `delivery:location` frame re-runs this reconciler and upgrades the
-    // fallback to a live map.
+    // delivery card remains usable either way, and a later `delivery:location`
+    // frame re-runs this reconciler and upgrades the fallback to a live map.
     if (!customer) {
       // Try to turn the shared address into a destination pin before we admit
       // there is no map. While the lookup runs, say so honestly instead of

@@ -551,9 +551,12 @@ function __registerLangChange(fn) {
       try {
         if (!id) {
           if (!password) { if (window.AdminToast) window.AdminToast.error("Password is required"); return; }
-          await window.AdminAPI.post("/admin/users", { name: name, email: email, phone: phone, username: username, role: role, status: status, balance: 0, password: password });
+          var newUserData = { name: name, email: email, phone: phone, role: role, status: status, balance: 0, password: password };
+          if (username) newUserData.username = username;
+          await window.AdminAPI.post("/admin/users", newUserData);
         } else {
-          var payload = { name: name, email: email, phone: phone, username: username, role: role, status: status, balance: 0 };
+          var payload = { name: name, email: email, phone: phone, role: role, status: status, balance: 0 };
+          if (username) payload.username = username;
           if (password) payload.password = password;
           await window.AdminAPI.put("/admin/users/" + id, payload);
         }

@@ -251,5 +251,6 @@ export function issueBadge(issue) {
         text = tr("delivery_issue_closed", "Problem closed");
     }
     const type = humanize(issue.issueType);
-    return `<div style="margin-top:8px;"><span class="ri-badge ${cls}"><i class="fa-solid ${icon}"></i> ${esc(text)}${type ? " · " + esc(type) : ""}</span></div>`;
+    const description = String(issue.description || "").trim();
+    return `<div style="margin-top:8px;"><span class="ri-badge ${cls}"><i class="fa-solid ${icon}"></i> ${esc(text)}${type ? " · " + esc(type) : ""}</span>${description ? `<small style="display:block;margin:4px 0 0 22px;">${esc(description)}</small>` : ""}</div>`;
 }

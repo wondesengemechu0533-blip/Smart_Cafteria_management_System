@@ -22,8 +22,8 @@
  *     -> only that rider is notified, deep-linked to the order card
  *     -> the order is immediately in their Ready for Delivery tab
  *   re-send  -> no duplicate notification, same rider
- *   every rider at capacity -> nobody is assigned, but the announcement still
- *     reaches every active rider of that cafeteria instead of vanishing
+ *   riders already holding more than five active deliveries can still be
+ *     considered for automatic dispatch
  *
  * Run: node Backend/verify-kitchen-send-to-delivery.js
  */
@@ -42,7 +42,6 @@ const User = require('./src/models/User');
 const Delivery = require('./src/models/Delivery');
 const Notification = require('./src/models/Notification');
 const OrderStatusHistory = require('./src/models/OrderStatusHistory');
-const Setting = require('./src/models/Setting');
 
 // Record socket traffic instead of sending it.
 const socketUtilsPath = require.resolve('./src/utils/socket.js');
@@ -231,7 +230,6 @@ async function cleanup() {
     Delivery.deleteMany({ orderId: { $in: orderIds } }),
     Notification.deleteMany({ orderId: { $in: orderIds } }),
     OrderStatusHistory.deleteMany({}),
-    Setting.deleteOne({ key: 'delivery_max_active_per_staff' }),
   ]);
 }
 
@@ -386,48 +384,51 @@ check('re-sending keeps the same rider and does not re-notify anyone', async () 
   );
 });
 
-check('when every rider is at capacity the order is still announced instead of vanishing', async () => {
-  // Cap each rider at one active run, then give both riders one run each.
-  await Setting.updateOne(
-    { key: 'delivery_max_active_per_staff' },
-    { $set: { value: 1, type: 'number', group: 'delivery', label: 'Max Active Deliveries per Staff' } },
-    { upsert: true }
-  );
+check('auto-dispatch still assigns orders when every rider has six active deliveries', async () => {
   const fillId = await seedReadyDeliveryOrder('filler');
   await Order.updateOne(
     { orderId: fillId },
     { $set: { status: 'pending', orderStatus: 'PENDING', deliveryStaffAssigned: riderNewId } }
+  );
+  for (let i = 0; i < 5; i += 1) {
+    const riderNewOrderId = await seedReadyDeliveryOrder(`rider-new-active-${i}`);
+    await Order.updateOne(
+      { orderId: riderNewOrderId },
+      { $set: { status: 'pending', orderStatus: 'PENDING', deliveryStaffAssigned: riderNewId } }
+    );
+    const riderOldOrderId = await seedReadyDeliveryOrder(`rider-old-active-${i}`);
+    await Order.updateOne(
+      { orderId: riderOldOrderId },
+      { $set: { status: 'pending', orderStatus: 'PENDING', deliveryStaffAssigned: riderOldId } }
+    );
+  }
+  const lastRiderOldOrderId = await seedReadyDeliveryOrder('rider-old-active-last');
+  await Order.updateOne(
+    { orderId: lastRiderOldOrderId },
+    { $set: { status: 'pending', orderStatus: 'PENDING', deliveryStaffAssigned: riderOldId } }
   );
 
   const order2 = await seedReadyDeliveryOrder('two');
   const res = await sendToDelivery(order2, asUser(kitchenUserId, 'kitchen', cafeteriaAId));
 
   assert.strictEqual(res.statusCode, 200, `send failed: ${JSON.stringify(res.body)}`);
-  assert.strictEqual(res.body.autoAssigned, false, 'nobody was free, so nothing could be assigned');
-  assert.strictEqual(res.body.assignedTo, null, 'a rider was attached despite being over the limit');
+  assert.strictEqual(res.body.autoAssigned, true, 'an active-delivery count blocked auto-assignment');
 
   const order = await Order.findOne({ orderId: order2 }).lean();
-  assert.ok(!order.deliveryStaffAssigned, 'the order was attached to a rider over capacity');
+  assert.ok(order.deliveryStaffAssigned, 'the order was not attached to a rider');
+  assert.ok(
+    [String(riderOldId), String(riderNewId)].includes(String(order.deliveryStaffAssigned)),
+    `unexpected auto-assigned rider: ${order.deliveryStaffAssigned}`
+  );
 
   const delivery = await Delivery.findOne({ order: order._id }).lean();
-  assert.strictEqual(delivery.status, 'REQUESTED', `expected REQUESTED, got ${delivery.status}`);
+  assert.strictEqual(delivery.status, 'ASSIGNED', `expected ASSIGNED, got ${delivery.status}`);
 
   const notes = await notificationsFor(order2);
-  assert.strictEqual(notes.length, 2, `expected both free riders of the cafeteria to hear about it, got ${notes.length}`);
-  const userIds = notes.map((n) => String(n.userId)).sort();
-  assert.deepStrictEqual(
-    userIds,
-    [String(riderOldId), String(riderNewId)].sort(),
-    'the fallback announcement went to the wrong people'
-  );
-  notes.forEach((n) => {
-    assert.ok(n.link && n.link.includes(`?orderId=${order2}`), `fallback link does not deep-link: ${n.link}`);
-  });
-  assert.ok(
-    !userIds.includes(String(riderOtherCafeteriaId)),
-    'another cafeteria was dragged in'
-  );
-  assert.ok(res.body.message.includes('No free rider'), `message should say no rider was free: ${res.body.message}`);
+  assert.ok(notes.some((note) => String(note.userId) === String(order.deliveryStaffAssigned)),
+    'assigned rider was not notified');
+  assert.ok(!notes.some((note) => String(note.userId) === String(riderOtherCafeteriaId)),
+    'another cafeteria was dragged in');
 });
 
 async function runAll() {

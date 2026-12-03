@@ -29,6 +29,7 @@ const DELIVERY_STATUSES = [
   'ARRIVED',
   'DELIVERED',
   'COMPLETED',
+  'REASSIGNMENT_REQUIRED',
   'FAILED',
   'CANCELLED',
 ];
@@ -148,7 +149,7 @@ const DeliverySchema = new mongoose.Schema(
     // Order.deliveryAcceptanceStatus for the existing kitchen/admin screens).
     acceptanceStatus: {
       type: String,
-      enum: ['PENDING_ACCEPTANCE', 'ACCEPTED', 'DECLINED'],
+      enum: ['PENDING_ACCEPTANCE', 'ACCEPTED', 'DECLINED', 'REASSIGNMENT_REQUIRED'],
       default: 'PENDING_ACCEPTANCE',
     },
     declineReason: { type: String, default: null },
@@ -161,15 +162,25 @@ const DeliverySchema = new mongoose.Schema(
     pickedUpAt: { type: Date, default: null },
     outForDeliveryAt: { type: Date, default: null },
     arrivedAt: { type: Date, default: null },
-    // Handover moment: proof of delivery was accepted. The delivery stays in
-    // the courier's ACTIVE list until it is completed, so nothing falls
-    // between the two lists.
+    // Handover moment: proof of delivery was accepted. Completion is persisted
+    // in the same transition, while this timestamp preserves the milestone.
     deliveredAt: { type: Date, default: null },
-    // Final close-out by the assigned courier. This is the terminal state that
-    // moves the order to COMPLETED.
+    // Final status timestamp, set together with deliveredAt after valid proof.
     completedAt: { type: Date, default: null },
     failedAt: { type: Date, default: null },
     cancelledAt: { type: Date, default: null },
+    reassignmentFromStatus: {
+      type: String,
+      enum: [...DELIVERY_STATUSES, null],
+      default: null,
+    },
+    assignmentHistory: [{
+      previousDeliveryPerson: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      deliveryPerson: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      reason: { type: String, default: '' },
+      changedAt: { type: Date, default: Date.now },
+    }],
 
     // --- Proof of delivery -------------------------------------------------
     // A delivery is only DELIVERED once the courier can prove the handover
@@ -264,10 +275,8 @@ DeliverySchema.index({ status: 1, deliveredAt: -1 });
 DeliverySchema.index({ status: 1, completedAt: -1 });
 
 /**
- * True once the delivery can no longer change state on its own.
- * DELIVERED is deliberately NOT terminal: the handover is proven, but the
- * assigned courier still has to close the delivery out, and only COMPLETED
- * finalises the order.
+ * True once the delivery can no longer change state on its own. Proof of
+ * handover records DELIVERED and COMPLETED immediately.
  */
 DeliverySchema.methods.isTerminal = function () {
   return ['COMPLETED', 'FAILED', 'CANCELLED'].includes(this.status);

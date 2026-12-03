@@ -82,7 +82,7 @@ function textNode(id) {
 function loadShared(sandbox) {
   const src = fs.readFileSync(SHARED, 'utf8').replace(/^export\s+/gm, '');
   vm.createContext(sandbox);
-  vm.runInContext(src + '\nglobalThis.__shared = { esc, tr, statusLabel, deliveryState, normalizeStatus, itemsChips, deliveryAddress, deliveryPhone, deliveryCoords, navUrl, getMyUserId, isAssignedToMe, apiErrorMessage, setRefreshLoading, money, statusClass };', sandbox, { filename: SHARED });
+  vm.runInContext(src + '\nglobalThis.__shared = { esc, tr, statusLabel, deliveryState, normalizeStatus, itemsChips, deliveryAddress, deliveryPhone, navUrl, getMyUserId, isAssignedToMe, apiErrorMessage, setRefreshLoading, money, statusClass };', sandbox, { filename: SHARED });
   return sandbox.__shared;
 }
 
@@ -96,7 +96,7 @@ function loadQueue(sandbox) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, '')
     // auto-boot must not run; we drive render()/deliveryCard() directly
     .replace(/document\.addEventListener\(["']DOMContentLoaded["'][\s\S]*$/m, '')
-    + '\nglobalThis.__queue = { deliveryCard, stageTracker, render, loadQueues, DELIVERY_STAGES, stageIndex, dedupeDeliveries, withStageLock, pickUpOrder, markOutForDelivery, markArrived, markCompleted, markDelivered };';
+    + '\nglobalThis.__queue = { deliveryCard, stageTracker, render, loadQueues, setupSocket, DELIVERY_STAGES, stageIndex, dedupeDeliveries, withStageLock, applyQueueSummary, acceptAssignment, claimDelivery, pickUpOrder, markOutForDelivery, markArrived, markDelivered };';
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox, { filename: QUEUE });
   return sandbox.__queue;
@@ -106,7 +106,7 @@ function makeSandbox({ orders, userId = 'RIDER1' } = {}) {
   const nodes = {};
   nodes.__orders = orders || [];
   ['deliveryList', 'errorBanner', 'refreshBtn', 'gpsStatus',
-    'statReady', 'statOut', 'statArrived', 'statAssignedMe', 'statAwaitingComplete'].forEach((id) => {
+    'statReady', 'statOut', 'statArrived', 'statAwaitingComplete', 'statAvailable', 'statCompleted'].forEach((id) => {
     nodes[id] = el(id);
   });
 
@@ -223,7 +223,7 @@ function order(over) {
 }
 
 // The five courier-owned stage transitions, in order.
-const COURIER_STAGES = ['pickup', 'out', 'arrived', 'delivered', 'complete'];
+const COURIER_STAGES = ['pickup', 'out', 'arrived', 'delivered'];
 
 /**
  * Only the stage-tracker's own action buttons count as a delivery stage. The card
@@ -265,6 +265,17 @@ async function main() {
       `expected no stage buttons while not ready/accepted, got: ${buttons.join(',')}`);
   });
 
+  await check('accepted orders waiting for the kitchen show no waiting message or disabled action', async () => {
+    const html = cardHtml(sandbox, order({
+      status: 'preparing',
+      deliveryStatus: 'ACCEPTED',
+      deliveryAcceptanceStatus: 'accepted',
+    }));
+    assert(!html.includes('Waiting for Kitchen'), 'waiting message should be removed');
+    assert(!html.includes('btn-disabled'), 'waiting disabled action should be removed');
+    assert(html.includes('Shiro'), 'the rest of the delivery card content should remain');
+  });
+
   await check('exactly one stage button: Pickup once accepted and ready', async () => {
     const html = cardHtml(sandbox, order({
       status: 'ready', deliveryStatus: 'ACCEPTED', deliveryAcceptanceStatus: 'accepted',
@@ -272,6 +283,11 @@ async function main() {
     const buttons = stageButtons(html);
     assert(buttons.length === 1, `expected exactly 1 stage button, got: ${buttons.join(',')}`);
     assert(buttons[0] === 'pickup', `expected the pickup button, got ${buttons[0]}`);
+    const gpsUi = fs.readFileSync(
+      path.join(__dirname, '..', 'Frontend', 'src', 'js', 'delivery', 'gps-ui.js'), 'utf8'
+    );
+    assert(gpsUi.includes('d-gps-map-pickup') && gpsUi.includes('data-action="pickup"'),
+      'the delivery map must offer a Pickup button instead of Navigate');
   });
 
   await check('only the next stage is offered after each transition (no skips)', async () => {
@@ -279,7 +295,6 @@ async function main() {
       { deliveryStatus: 'PICKED_UP', expected: 'out' },
       { deliveryStatus: 'OUT_FOR_DELIVERY', expected: 'arrived' },
       { deliveryStatus: 'ARRIVED', expected: 'delivered' },
-      { deliveryStatus: 'DELIVERED', expected: 'complete' },
     ];
     for (const c of cases) {
       const html = cardHtml(sandbox, order({
@@ -310,14 +325,45 @@ async function main() {
     assert(buttons.length === 0, `completed order must not offer stages, got ${buttons.join(',')}`);
   });
 
-  await check('a cancelled order shows a halted tracker, never a progress bar', async () => {
-    const html = cardHtml(sandbox, order({
-      deliveryStatus: 'CANCELLED', isCancelled: true,
+  await check('a successful delivered response removes the completed order from the queue', async () => {
+    const delivered = order({
+      status: 'delivered',
+      deliveryStatus: 'DELIVERED',
+      deliveryAcceptanceStatus: 'accepted',
+    });
+    assert(cardHtml(sandbox, delivered) !== '',
+      'delivered orders must remain available for the Complete action');
+  });
+
+  await check('final outcomes leave the active queue while delivered and accepted work remain', async () => {
+    for (const status of ['COMPLETED', 'FAILED', 'CANCELLED']) {
+      const html = cardHtml(sandbox, order({
+        status,
+        deliveryStatus: status,
+        isTerminal: true,
+      }));
+      assert(html === '', `${status.toLowerCase()} orders must be removed from the active queue`);
+    }
+    const accepted = cardHtml(sandbox, order({
+      status: 'ready',
+      deliveryStatus: 'ACCEPTED',
+      deliveryAcceptanceStatus: 'accepted',
     }));
-    assert(html.includes('d-stages halted'), 'cancelled must use the halted tracker');
-    assert(!html.includes('d-stage-dot'), 'cancelled must not render a forward progress bar');
-    const buttons = stageButtons(html);
-    assert(buttons.length === 0, `cancelled order must not offer stages, got ${buttons.join(',')}`);
+    assert(accepted !== '', 'accepted active orders must remain visible in the queue');
+    const delivered = cardHtml(sandbox, order({
+      status: 'delivered',
+      deliveryStatus: 'DELIVERED',
+      deliveryAcceptanceStatus: 'accepted',
+    }));
+    assert(delivered !== '', 'the proof dialog may be open while the server is processing the handover');
+    const completed = cardHtml(sandbox, order({
+      status: 'Completed',
+      orderStatus: 'COMPLETED',
+      deliveryStatus: 'COMPLETED',
+      deliveryAcceptanceStatus: 'accepted',
+      isTerminal: true,
+    }));
+    assert(completed === '', 'completed orders must not appear in the active queue');
   });
 
   await check('a stage button is bound to its own order id', async () => {
@@ -355,17 +401,28 @@ async function main() {
     // Populate the module's own `orders` list the way the page does on boot,
     // so markDelivered can find the order it is asked to hand over.
     await q.loadQueues();
-    // Walk each courier stage in order and record the endpoint hit.
+    // Earlier courier stages call their own PATCH endpoint. Delivered opens
+    // the proof modal; its successful response already carries COMPLETED.
     for (const action of COURIER_STAGES) {
       calls.length = 0;
       if (action === 'delivered') {
-        // Delivered opens the proof modal rather than calling PATCH directly.
         let opened = false;
-        s.sandbox.openProofModal = () => { opened = true; };
+        let onSuccess;
+        s.sandbox.openProofModal = (_order, callback) => { opened = true; onSuccess = callback; };
         await q.markDelivered('DEL-1');
         assert(opened, 'delivered must open the proof modal (OTP/photo) before writing');
+        onSuccess({
+          order: order({
+            status: 'Completed',
+            orderStatus: 'COMPLETED',
+            deliveryStatus: 'COMPLETED',
+            deliveryAcceptanceStatus: 'accepted',
+          }),
+        });
+        assert(!s.nodes.deliveryList.innerHTML.includes('DEL-1'),
+          'successful proof response must remove the completed order from the active list');
       } else {
-        const fn = { pickup: q.pickUpOrder, out: q.markOutForDelivery, arrived: q.markArrived, complete: q.markCompleted }[action];
+        const fn = { pickup: q.pickUpOrder, out: q.markOutForDelivery, arrived: q.markArrived }[action];
         await fn('DEL-1');
         await new Promise((r) => setImmediate(r));
         assert(calls.length === 1, `${action}: expected 1 PATCH, got ${calls.length}`);
@@ -375,7 +432,6 @@ async function main() {
           pickup: 'pickup',
           out: 'out-for-delivery',
           arrived: 'arrived',
-          complete: 'complete',
         }[action];
         assert(calls[0].includes(expected), `${action}: expected /${expected}, got ${calls[0]}`);
       }
@@ -395,6 +451,7 @@ async function main() {
     };
     const q = s.sandbox.__queue;
     q.pickUpOrder('DEL-1');
+    assert(calls.length === 1, 'the PATCH should be sent synchronously from the click handler');
     q.pickUpOrder('DEL-1');
     q.pickUpOrder('DEL-1');
     release();
@@ -410,7 +467,7 @@ async function main() {
       'the live stage must be a <button> with an actionable btn-action class');
   });
 
-  await check('render draws the tracker into the real page list', async () => {
+  await check('All includes assigned orders and keeps their stage actions', async () => {
     const s = makeSandbox({
       orders: [order({ status: 'ready', deliveryStatus: 'ACCEPTED', deliveryAcceptanceStatus: 'accepted' })],
     });
@@ -419,9 +476,240 @@ async function main() {
     // /deliveries/mine and then renders into the real #deliveryList.
     await s.sandbox.__loaded.queue.loadQueues();
     const html = s.nodes.deliveryList.innerHTML;
-    assert(html.includes('DEL-1'), 'the assigned order must render in #deliveryList');
+    assert(html.includes('DEL-1'), 'assigned orders must render in All');
     assert(/data-action="pickup"/.test(html),
-      'the rendered card must contain the pickup stage button');
+      'assigned accepted orders must keep their pickup action in All');
+  });
+
+  await check('claim response moves the card to Assigned to Me without a board reload', async () => {
+    const s = makeSandbox({ orders: [] });
+    const q = loadQueue(s.sandbox);
+    s.sandbox.__loaded = { shared: s.sandbox.__shared, queue: q };
+    let boardRequests = 0;
+    s.sandbox.api.get = async (path) => {
+      s.apiCalls.push(`GET ${path}`);
+      if (path === '/deliveries/board') {
+        boardRequests += 1;
+        return { assigned: [], available: [order({ deliveryStaffAssigned: null, deliveryPersonId: null })] };
+      }
+      if (path === '/deliveries/my-history?status=completed') return { orders: [] };
+      return {};
+    };
+    s.sandbox.api.patch = async (path) => {
+      s.apiCalls.push(`PATCH ${path}`);
+      return { success: true, order: order({
+        deliveryStatus: 'ACCEPTED',
+        deliveryAcceptanceStatus: 'accepted',
+        deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider One', role: 'delivery' },
+        deliveryPersonId: 'RIDER1',
+      }) };
+    };
+    await q.loadQueues();
+    await q.claimDelivery('DEL-1');
+    assert(boardRequests === 1, `claim refetched the board ${boardRequests - 1} extra time(s)`);
+    assert(/data-action="pickup"/.test(s.nodes.deliveryList.innerHTML),
+      'Pickup should appear immediately from the confirmed claim response');
+    assert(!/data-action="claim"/.test(s.nodes.deliveryList.innerHTML),
+      'the claimed order must no longer show Claim');
+  });
+
+  await check('assignment acceptance updates the card without a board reload or success popup', async () => {
+    const assigned = order({
+      status: 'ready',
+      deliveryStatus: 'ASSIGNED',
+      deliveryAcceptanceStatus: 'pending_acceptance',
+      deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider One', role: 'delivery' },
+      deliveryPersonId: 'RIDER1',
+    });
+    const s = makeSandbox({ orders: [assigned] });
+    const q = loadQueue(s.sandbox);
+    s.sandbox.__loaded = { shared: s.sandbox.__shared, queue: q };
+    let boardRequests = 0;
+    let alerts = 0;
+    s.sandbox.api.get = async (path) => {
+      if (path === '/deliveries/board') boardRequests += 1;
+      if (path === '/deliveries/my-history?status=completed') return { orders: [] };
+      return {};
+    };
+    s.sandbox.alert = () => { alerts += 1; };
+    s.sandbox.api.patch = async () => ({
+      success: true,
+      order: {
+        ...assigned,
+        deliveryStatus: 'ACCEPTED',
+        deliveryAcceptanceStatus: 'accepted',
+      },
+    });
+
+    await q.loadQueues();
+    await q.acceptAssignment('DEL-1', true);
+    assert(boardRequests === 1, `assignment acceptance refetched the board ${boardRequests - 1} extra time(s)`);
+    assert(alerts === 0, 'successful assignment acceptance showed a blocking popup');
+    assert(/data-action="pickup"/.test(s.nodes.deliveryList.innerHTML),
+      'Pickup should appear immediately after confirmed assignment acceptance');
+  });
+
+  await check('confirmed stage transitions update only the affected delivery card', async () => {
+    const s = makeSandbox({ orders: [] });
+    const q = loadQueue(s.sandbox);
+    s.sandbox.__loaded = { shared: s.sandbox.__shared, queue: q };
+    let boardRequests = 0;
+    let current = order({
+      deliveryStatus: 'ACCEPTED',
+      deliveryAcceptanceStatus: 'accepted',
+      deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider One', role: 'delivery' },
+      deliveryPersonId: 'RIDER1',
+    });
+    const nextStates = {
+      pickup: 'PICKED_UP',
+      'out-for-delivery': 'OUT_FOR_DELIVERY',
+      arrived: 'ARRIVED',
+    };
+    s.sandbox.openProofModal = (_order, onSuccess) => {
+      current = {
+        ...current,
+        status: 'Completed',
+        orderStatus: 'COMPLETED',
+        deliveryStatus: 'COMPLETED',
+      };
+      onSuccess({ success: true, order: current });
+    };
+    s.sandbox.api.get = async (path) => {
+      s.apiCalls.push(`GET ${path}`);
+      if (path === '/deliveries/board') {
+        boardRequests += 1;
+        return { assigned: [current], available: [] };
+      }
+      if (path === '/deliveries/my-history?status=completed') return { orders: [] };
+      return {};
+    };
+    s.sandbox.api.patch = async (path) => {
+      s.apiCalls.push(`PATCH ${path}`);
+      const stage = path.split('/').pop();
+      current = { ...current, deliveryStatus: nextStates[stage] };
+      return { success: true, order: current };
+    };
+    await q.loadQueues();
+    await q.pickUpOrder('DEL-1');
+    await q.markOutForDelivery('DEL-1');
+    await q.markArrived('DEL-1');
+    await q.markDelivered('DEL-1');
+    assert(boardRequests === 1, `status transitions refetched the board ${boardRequests - 1} extra time(s)`);
+    assert(!/DEL-1/.test(s.nodes.deliveryList.innerHTML),
+      'Completed order should leave the active delivery list immediately');
+    assert(s.apiCalls.filter((call) => call.startsWith('PATCH ')).length === 3,
+      'earlier stage transitions should each send one status request; delivered finalizes from proof');
+  });
+
+  await check('HTTP and Socket.IO completion copies increment the completed counter once', async () => {
+    const deliveredOrder = order({
+      deliveryStatus: 'DELIVERED',
+      status: 'delivered',
+      deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider One', role: 'delivery' },
+      deliveryPersonId: 'RIDER1',
+    });
+    const s = makeSandbox({ orders: [deliveredOrder] });
+    const q = loadQueue(s.sandbox);
+    s.sandbox.__loaded = { shared: s.sandbox.__shared, queue: q };
+    s.sandbox.api.get = async (path) => {
+      if (path === '/deliveries/board') return { assigned: [deliveredOrder], available: [] };
+      if (path === '/deliveries/my-history?status=completed') return { orders: [] };
+      return {};
+    };
+    await q.loadQueues();
+    s.nodes.statCompleted.textContent = '0';
+    const completed = order({
+      status: 'Completed',
+      deliveryStatus: 'COMPLETED',
+      deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider One', role: 'delivery' },
+      deliveryPersonId: 'RIDER1',
+    });
+    q.applyQueueSummary(completed);
+    q.applyQueueSummary(completed);
+    assert(s.nodes.statCompleted.textContent === '1',
+      `duplicate completion frames should count once, got ${s.nodes.statCompleted.textContent}`);
+    assert(!/DEL-1/.test(s.nodes.deliveryList.innerHTML),
+      'a completed order must disappear immediately after the completion event');
+  });
+
+  await check('Socket status updates patch the card and reconnect resynchronizes the board', async () => {
+    const s = makeSandbox({ orders: [] });
+    const q = loadQueue(s.sandbox);
+    s.sandbox.__loaded = { shared: s.sandbox.__shared, queue: q };
+    let boardRequests = 0;
+    let current = order({ deliveryStaffAssigned: null, deliveryPersonId: null });
+    s.sandbox.api.get = async (path) => {
+      if (path === '/deliveries/board') {
+        boardRequests += 1;
+        return { assigned: current.deliveryPersonId ? [current] : [], available: current.deliveryPersonId ? [] : [current] };
+      }
+      if (path === '/deliveries/my-history?status=completed') return { orders: [] };
+      return {};
+    };
+    const handlers = {};
+    s.sandbox.socketClient = {
+      on: (event, callback) => { handlers[event] = callback; },
+      connect: () => {},
+      isDeliveryStaff: () => true,
+      joinDeliveryRoom: () => {},
+      socket: { emit: () => {} },
+    };
+    await q.loadQueues();
+    q.setupSocket();
+    current = order({
+      status: 'ready',
+      deliveryStatus: 'ASSIGNED',
+      deliveryAcceptanceStatus: 'pending_acceptance',
+      deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider One', role: 'delivery' },
+      deliveryPersonId: 'RIDER1',
+    });
+    handlers['delivery:assigned'](current);
+    assert(boardRequests === 1, `a delivery:assigned frame refetched the board (${boardRequests} total requests)`);
+    assert(/data-action="accept"/.test(s.nodes.deliveryList.innerHTML),
+      'the assignment frame did not update the response actions');
+    assert(!/data-action="claim"/.test(s.nodes.deliveryList.innerHTML),
+      'the assigned delivery still offers Claim');
+    handlers.connect();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(boardRequests === 2, `socket reconnect did not trigger a single board resync (got ${boardRequests})`);
+  });
+
+  await check('a socket reconnect queues a board refresh while the initial request is in flight', async () => {
+    const s = makeSandbox({ orders: [] });
+    const q = loadQueue(s.sandbox);
+    s.sandbox.__loaded = { shared: s.sandbox.__shared, queue: q };
+    let boardRequests = 0;
+    let failFirstRequest;
+    s.sandbox.api.get = async (path) => {
+      if (path === '/deliveries/board') {
+        boardRequests += 1;
+        if (boardRequests === 1) {
+          return new Promise((resolve, reject) => { failFirstRequest = reject; });
+        }
+        return { assigned: [], available: [] };
+      }
+      if (path === '/deliveries/my-history?status=completed') return { orders: [] };
+      return {};
+    };
+    const handlers = {};
+    s.sandbox.socketClient = {
+      on: (event, callback) => { handlers[event] = callback; },
+      connect: () => {},
+      isDeliveryStaff: () => true,
+      joinDeliveryRoom: () => {},
+      socket: { emit: () => {} },
+    };
+
+    const initialLoad = q.loadQueues();
+    q.setupSocket();
+    handlers.connect();
+    assert(boardRequests === 1, 'reconnect should not start a parallel board request');
+
+    failFirstRequest(new Error('Could not connect to backend server.'));
+    await initialLoad;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(boardRequests === 2, `queued reconnect refresh was not started (got ${boardRequests} requests)`);
+    assert(s.nodes.errorBanner.style.display === 'none', 'successful queued refresh did not clear the network error');
   });
 
   await check('Kitchen never owns a delivery stage button', async () => {

@@ -31,6 +31,7 @@ const Order = require('./src/models/Order');
 const User = require('./src/models/User');
 const Delivery = require('./src/models/Delivery');
 const OrderStatusHistory = require('./src/models/OrderStatusHistory');
+const Notification = require('./src/models/Notification');
 
 let passed = 0;
 const failures = [];
@@ -53,6 +54,7 @@ require.cache[socketUtilsPath].exports = Object.assign({}, realSocket, {
 const kitchenController = require('./src/controllers/kitchen.controller.js');
 const deliveryController = require('./src/controllers/delivery.controller.js');
 const cashierController = require('./src/controllers/cashier.controller.js');
+const orderController = require('./src/controllers/order.controller.js');
 
 function mockRes() {
   const res = { statusCode: 200, body: null, headers: {} };
@@ -73,13 +75,21 @@ function makeReq(user, params, query, body) {
 
 const kitchenUser = () => ({ id: String(kitchenId), role: 'kitchen', name: 'Kitchen' });
 const managerUser = () => ({ id: String(managerId), role: 'manager', name: 'Manager' });
-const riderUser = () => ({ id: String(riderId), role: 'delivery', name: 'Rider' });
+const riderUser = (id = riderId) => ({ id: String(id), role: 'delivery', name: 'Rider' });
+const actionTimings = [];
+async function measureAction(name, operation) {
+  const started = process.hrtime.bigint();
+  const result = await operation();
+  actionTimings.push({ name, ms: Number(process.hrtime.bigint() - started) / 1e6 });
+  return result;
+}
 
 // --- Fixtures ---------------------------------------------------------------
 const now = new Date();
 let cafeteriaId;
-let kitchenId, managerId, riderId, customerId;
+let kitchenId, managerId, riderId, contenderId, customerId;
 let orderId, orderDocId;
+const activeCapacityOrderIds = [];
 
 const mkUser = (o) => ({
   name: o.name,
@@ -111,6 +121,7 @@ async function seed() {
   kitchenId = (await User.create(mkUser({ name: 'LC Kitchen', email: 'lck@t.test', phone: '+251911000020', role: 'kitchen' })))._id;
   managerId = (await User.create(mkUser({ name: 'LC Manager', email: 'lcm@t.test', phone: '+251911000021', role: 'manager' })))._id;
   riderId = (await User.create(mkUser({ name: 'LC Rider', email: 'lcr@t.test', phone: '+251911000022', role: 'delivery' })))._id;
+  contenderId = (await User.create(mkUser({ name: 'LC Contender', email: 'lcc2@t.test', phone: '+251911000024', role: 'delivery' })))._id;
   customerId = (await User.create(mkUser({ name: 'LC Customer', email: 'lcc@t.test', phone: '+251911000023', role: 'customer' })))._id;
 
   // Exactly what POST /api/orders writes before any payment: PENDING/PENDING
@@ -150,10 +161,13 @@ async function seed() {
 async function cleanup() {
   await Promise.all([
     mongoose.connection.collection('cafeterias').deleteMany({ _id: cafeteriaId }),
-    User.deleteMany({ email: { $in: ['lck@t.test', 'lcm@t.test', 'lcr@t.test', 'lcc@t.test'] } }),
+    User.deleteMany({ email: { $in: ['lck@t.test', 'lcm@t.test', 'lcr@t.test', 'lcc2@t.test', 'lcc@t.test'] } }),
     Order.deleteMany({ orderId }),
     Delivery.deleteMany({ orderId }),
+    Order.deleteMany({ orderId: { $in: activeCapacityOrderIds } }),
+    Delivery.deleteMany({ orderId: { $in: activeCapacityOrderIds } }),
     OrderStatusHistory.deleteMany({ orderId: orderDocId }),
+    Notification.deleteMany({ orderId }),
   ]);
 }
 
@@ -202,6 +216,23 @@ check('3. payment confirmed -> the order is released to the kitchen queue', asyn
 
   const orderNew = emitted.find((e) => e.room === 'kitchen' && e.event === 'order:new' && e.payload?.orderId === orderId);
   if (!orderNew) throw new Error('no order:new frame was emitted to the kitchen room on payment');
+
+  const received = await Notification.findOne({
+    userId: customerId,
+    orderId,
+    eventKey: `customer:received:${orderId}`,
+  });
+  if (!received) throw new Error('customer did not receive a persisted Order Received notification');
+  if (received.type !== 'status_update' || received.link !== `/src/pages/customer/order-tracking.html?orderId=${encodeURIComponent(orderId)}`) {
+    throw new Error('Order Received notification has the wrong type or tracking link');
+  }
+  const receivedFrame = emitted.find(
+    (e) =>
+      e.room === `user:${customerId}` &&
+      e.event === 'notification:new' &&
+      e.payload?.eventKey === `customer:received:${orderId}`
+  );
+  if (!receivedFrame) throw new Error('customer did not receive the realtime Order Received notification');
 });
 
 check('4. the paid order now shows as PENDING on the Kitchen Dashboard', async () => {
@@ -223,6 +254,13 @@ check('5. Kitchen -> PREPARING writes both status fields and an audit row', asyn
   const row = await OrderStatusHistory.findOne({ orderId: orderDocId, newStatus: 'PREPARING' });
   if (!row) throw new Error('no PENDING -> PREPARING history row');
   if (String(row.changedBy) !== String(kitchenId)) throw new Error('history row is not attributed to the kitchen staff');
+
+  const preparingNotice = await Notification.findOne({
+    userId: customerId,
+    orderId,
+    title: 'Order Accepted!',
+  });
+  if (!preparingNotice) throw new Error('customer did not receive a persisted kitchen-preparing notification');
 });
 
 check('6. Kitchen -> READY writes both status fields and an audit row', async () => {
@@ -235,18 +273,29 @@ check('6. Kitchen -> READY writes both status fields and an audit row', async ()
   }
   const row = await OrderStatusHistory.findOne({ orderId: orderDocId, newStatus: 'READY' });
   if (!row) throw new Error('no PREPARING -> READY history row');
+
+  const readyNotice = await Notification.findOne({
+    userId: customerId,
+    orderId,
+    title: 'Order Ready for Delivery!',
+  });
+  if (!readyNotice) throw new Error('customer did not receive a persisted kitchen-ready notification');
 });
 
 check('7. Send to Delivery publishes the new delivery order to the staff queue', async () => {
   emitted.length = 0;
-  // "Send to Delivery" auto-dispatches to a free rider now; step 8 is this
-  // flow's explicit manager assignment, so the only rider in the system is
-  // offline for the press of the button (the order stays awaiting dispatch)
-  // and back online for the assignment below.
-  await User.updateOne({ _id: riderId }, { $set: { status: 'BLOCKED', isActive: false } });
+  // Keep both riders unavailable during dispatch so step 8 exercises Claim
+  // Order against an unassigned job rather than a kitchen auto-dispatch.
+  await User.updateMany(
+    { _id: { $in: [riderId, contenderId] } },
+    { $set: { status: 'BLOCKED', isActive: false } }
+  );
   const res = await mockRes();
   await kitchenController.sendOrderToDelivery(makeReq(kitchenUser(), { orderId }), res);
-  await User.updateOne({ _id: riderId }, { $set: { status: 'ACTIVE', isActive: true } });
+  await User.updateMany(
+    { _id: { $in: [riderId, contenderId] } },
+    { $set: { status: 'ACTIVE', isActive: true } }
+  );
   if (res.statusCode !== 200) throw new Error(`send-to-delivery -> ${res.statusCode} ${res.body?.error || ''}`);
   const delivery = await Delivery.findOne({ order: orderDocId });
   if (!delivery) throw new Error('no Delivery record was created');
@@ -255,17 +304,91 @@ check('7. Send to Delivery publishes the new delivery order to the staff queue',
   if (!frame) throw new Error('the delivery room was not told about the new delivery order');
 });
 
-check('8. Delivery Staff -> ACCEPT', async () => {
-  let res = await mockRes();
-  await deliveryController.assignDelivery(
-    makeReq(managerUser(), { id: orderId }, {}, { deliveryStaffId: String(riderId) }),
+check('7a. Claim Order succeeds with more than five active deliveries', async () => {
+  const source = await Order.findById(orderDocId).lean();
+  for (let i = 0; i < 6; i += 1) {
+    const activeOrderId = `${orderId}-ACTIVE-${i}`;
+    activeCapacityOrderIds.push(activeOrderId);
+    const activeOrder = await Order.create({
+      ...source,
+      _id: undefined,
+      orderId: activeOrderId,
+      clientOrderId: undefined,
+      delivery: undefined,
+      deliveryStaffAssigned: contenderId,
+      status: 'ready',
+      orderStatus: 'READY_FOR_DELIVERY',
+    });
+    const activeDelivery = await Delivery.create({
+      order: activeOrder._id,
+      orderId: activeOrderId,
+      customer: customerId,
+      deliveryPerson: contenderId,
+      cafeteriaId,
+      status: 'ACCEPTED',
+      acceptanceStatus: 'ACCEPTED',
+    });
+    // Older rows can have a missing Order.delivery pointer while the
+    // Delivery.order link is intact. Capacity must still count this as one job.
+    if (i !== 0) {
+      await Order.updateOne({ _id: activeOrder._id }, { $set: { delivery: activeDelivery._id } });
+    }
+  }
+
+  const unlimitedOrderId = `${orderId}-UNLIMITED-CLAIM`;
+  activeCapacityOrderIds.push(unlimitedOrderId);
+  const unlimitedOrder = await Order.create({
+    ...source,
+    _id: undefined,
+    orderId: unlimitedOrderId,
+    clientOrderId: undefined,
+    delivery: undefined,
+    deliveryStaffAssigned: null,
+    status: 'ready',
+    orderStatus: 'READY_FOR_DELIVERY',
+  });
+  const unlimitedDelivery = await Delivery.create({
+    order: unlimitedOrder._id,
+    orderId: unlimitedOrderId,
+    customer: customerId,
+    deliveryPerson: null,
+    cafeteriaId,
+    status: 'REQUESTED',
+  });
+  await Order.updateOne({ _id: unlimitedOrder._id }, { $set: { delivery: unlimitedDelivery._id } });
+  const res = await mockRes();
+  await deliveryController.claimDelivery(
+    makeReq(riderUser(contenderId), { id: unlimitedOrderId }, {}, {}),
     res
   );
-  if (res.statusCode !== 200) throw new Error(`assign -> ${res.statusCode} ${res.body?.error || ''}`);
+  if (res.statusCode !== 200) {
+    throw new Error(`claim with six existing active deliveries failed: ${res.statusCode} ${res.body?.error || ''}`);
+  }
+  const claimed = await Delivery.findOne({ orderId: unlimitedOrderId }).lean();
+  if (String(claimed.deliveryPerson) !== String(contenderId) || claimed.status !== 'ACCEPTED') {
+    throw new Error('the additional delivery was not persisted to the claiming rider');
+  }
+});
 
-  res = await mockRes();
-  await deliveryController.respondToAssignment(makeReq(riderUser(), { id: orderId }, {}, { accept: true }), res);
-  if (res.statusCode !== 200) throw new Error(`accept -> ${res.statusCode} ${res.body?.error || ''}`);
+check('8. simultaneous Claim Order requests have one atomic winner', async () => {
+  const contenders = [
+    { id: riderId, response: await mockRes() },
+    { id: contenderId, response: await mockRes() },
+  ];
+  await Promise.all(contenders.map(({ id, response }) =>
+    measureAction('Claim Order', () =>
+      deliveryController.claimDelivery(makeReq(riderUser(id), { id: orderId }, {}, {}), response)
+    )
+  ));
+  const winners = contenders.filter(({ response }) => response.statusCode === 200);
+  const losers = contenders.filter(({ response }) => response.statusCode === 409);
+  if (winners.length !== 1 || losers.length !== 1) {
+    throw new Error(`expected one 200 and one 409, got ${contenders.map(({ response }) => response.statusCode).join(', ')}`);
+  }
+  riderId = winners[0].id;
+  if (winners[0].response.body?.order?.deliveryStatus !== 'ACCEPTED') {
+    throw new Error('claim response did not confirm ACCEPTED');
+  }
 
   const d = await Delivery.findOne({ order: orderDocId });
   if (d.status !== 'ACCEPTED') throw new Error(`expected ACCEPTED, got ${d.status}`);
@@ -275,7 +398,9 @@ check('8. Delivery Staff -> ACCEPT', async () => {
 
 check('9. PICKED UP -> OUT FOR DELIVERY mirrors onto the order', async () => {
   let res = await mockRes();
-  await deliveryController.pickUpOrder(makeReq(riderUser(), { id: orderId }, {}, {}), res);
+  await measureAction('Pickup', () =>
+    deliveryController.pickUpOrder(makeReq(riderUser(), { id: orderId }, {}, {}), res)
+  );
   if (res.statusCode !== 200) throw new Error(`pickup -> ${res.statusCode} ${res.body?.error || ''}`);
   let o = await Order.findById(orderDocId);
   if (o.status !== 'picked_up' || o.orderStatus !== 'PICKED_UP') {
@@ -283,7 +408,9 @@ check('9. PICKED UP -> OUT FOR DELIVERY mirrors onto the order', async () => {
   }
 
   res = await mockRes();
-  await deliveryController.markOutForDelivery(makeReq(riderUser(), { id: orderId }, {}, {}), res);
+  await measureAction('Out for Delivery', () =>
+    deliveryController.markOutForDelivery(makeReq(riderUser(), { id: orderId }, {}, {}), res)
+  );
   if (res.statusCode !== 200) throw new Error(`out-for-delivery -> ${res.statusCode} ${res.body?.error || ''}`);
   o = await Order.findById(orderDocId);
   if (o.status !== 'out_for_delivery' || o.orderStatus !== 'OUT_FOR_DELIVERY') {
@@ -291,41 +418,103 @@ check('9. PICKED UP -> OUT FOR DELIVERY mirrors onto the order', async () => {
   }
 });
 
-check('10. DELIVERED (manager proof override) keeps the order at DELIVERED', async () => {
+check('10. DELIVERED requires proof', async () => {
   let res = await mockRes();
-  await deliveryController.markArrived(makeReq(riderUser(), { id: orderId }, {}, {}), res);
+  await measureAction('Arrived', () =>
+    deliveryController.markArrived(makeReq(riderUser(), { id: orderId }, {}, {}), res)
+  );
   if (res.statusCode !== 200) throw new Error(`arrived -> ${res.statusCode} ${res.body?.error || ''}`);
 
   res = await mockRes();
-  await deliveryController.markDelivered(
-    makeReq(managerUser(), { id: orderId }, {}, { overrideReason: 'Customer confirmed by phone' }),
+  await deliveryController.updateDeliveryStatus(
+    makeReq(riderUser(), { id: orderId }, {}, { status: 'DELIVERED' }),
     res
   );
-  if (res.statusCode !== 200) throw new Error(`delivered -> ${res.statusCode} ${res.body?.error || ''}`);
+  if (res.statusCode !== 400 || res.body?.code !== 'PROOF_REQUIRED') {
+    throw new Error(`generic status update should require the proof endpoint, got ${res.statusCode}`);
+  }
+
+  res = await mockRes();
+  await measureAction('Delivered without proof', () =>
+    deliveryController.markDelivered(
+      makeReq(riderUser(), { id: orderId }, {}, {}),
+      res
+    )
+  );
+  if (res.statusCode !== 400 || res.body?.code !== 'PROOF_REQUIRED') {
+    throw new Error(`expected 400 PROOF_REQUIRED, got ${res.statusCode} ${res.body?.code || ''}`);
+  }
 
   const o = await Order.findById(orderDocId);
-  if (o.orderStatus !== 'DELIVERED') throw new Error(`order should be DELIVERED, got ${o.orderStatus}`);
-  if (o.status === 'Completed' || o.orderStatus === 'COMPLETED') {
-    throw new Error('the order was completed by the handover step alone');
-  }
+  if (o.orderStatus !== 'ARRIVED') throw new Error(`order should remain ARRIVED, got ${o.orderStatus}`);
 });
 
-check('11. DELIVERED -> COMPLETED finalises the order', async () => {
+check('11. an order-save failure rolls back both automatic final milestones', async () => {
+  const originalSave = Order.prototype.save;
+  Order.prototype.save = async function (...args) {
+    if (String(this._id) === String(orderDocId) && this.orderStatus === 'COMPLETED') {
+      throw new Error('intentional lifecycle-test save failure');
+    }
+    return originalSave.apply(this, args);
+  };
+  try {
+    const res = await mockRes();
+    await deliveryController.markDelivered(
+      makeReq(riderUser(), { id: orderId }, {}, { proofPhoto: 'https://example.invalid/test-proof.jpg' }),
+      res
+    );
+    if (res.statusCode !== 500) throw new Error(`expected failed finalization to return 500, got ${res.statusCode}`);
+  } finally {
+    Order.prototype.save = originalSave;
+  }
+  const delivery = await Delivery.findOne({ order: orderDocId });
+  if (delivery.status !== 'ARRIVED') throw new Error(`expected delivery rollback to ARRIVED, got ${delivery.status}`);
+  if (delivery.statusHistory.some((entry) => ['DELIVERED', 'COMPLETED'].includes(entry.status))) {
+    throw new Error('failed finalization left an orphan Delivered or Completed history entry');
+  }
+  const order = await Order.findById(orderDocId);
+  if (order.orderStatus !== 'ARRIVED') throw new Error(`order changed despite its failed save: ${order.orderStatus}`);
+});
+
+check('12. proof of delivery immediately completes the order', async () => {
+  emitted.length = 0;
   const res = await mockRes();
-  await deliveryController.markCompleted(makeReq(riderUser(), { id: orderId }, {}, {}), res);
-  if (res.statusCode !== 200) throw new Error(`complete -> ${res.statusCode} ${res.body?.error || ''}`);
+  await measureAction('Delivered and completed', () =>
+    deliveryController.markDelivered(
+      makeReq(riderUser(), { id: orderId }, {}, { proofPhoto: 'https://example.invalid/test-proof.jpg' }),
+      res
+    )
+  );
+  if (res.statusCode !== 200) throw new Error(`delivered -> ${res.statusCode} ${res.body?.error || ''}`);
 
   const o = await Order.findById(orderDocId);
   if (o.orderStatus !== 'COMPLETED' || o.status !== 'Completed') {
     throw new Error(`expected COMPLETED/Completed, got ${o.orderStatus}/${o.status}`);
   }
   if (!o.completedTime) throw new Error('completedTime was not stamped');
+  if (!o.deliveredAt) throw new Error('deliveredAt was not stamped');
 
   const d = await Delivery.findOne({ order: orderDocId });
   if (d.status !== 'COMPLETED') throw new Error(`delivery should be COMPLETED, got ${d.status}`);
+  if (!d.deliveredAt || !d.completedAt) throw new Error('delivery final timestamps were not persisted');
+  const statuses = d.statusHistory.map((entry) => entry.status);
+  for (const status of ['ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED', 'DELIVERED', 'COMPLETED']) {
+    if (statuses.filter((entry) => entry === status).length !== 1) {
+      throw new Error(`expected exactly one ${status} delivery history entry`);
+    }
+  }
+  if (res.body.order.deliveryStatus !== 'COMPLETED' || res.body.order.orderStatus !== 'COMPLETED') {
+    throw new Error('the response did not publish the final status fields');
+  }
+  if (!emitted.some((e) => e.event === 'order:status' && e.payload?.deliveryStatus === 'COMPLETED')) {
+    throw new Error('the final order status was not broadcast to connected clients');
+  }
+  if (!emitted.some((e) => e.event === 'delivery:completed')) {
+    throw new Error('the delivery:completed lifecycle event was not emitted');
+  }
 });
 
-check('12. Delivery History contains the completed order', async () => {
+check('13. Delivery History contains the completed order', async () => {
   const res = await mockRes();
   await deliveryController.getMyDeliveryHistory(makeReq(riderUser(), {}, { status: 'completed' }), res);
   if (res.statusCode !== 200) throw new Error(`my-history -> ${res.statusCode} ${res.body?.error || ''}`);
@@ -333,7 +522,18 @@ check('12. Delivery History contains the completed order', async () => {
   if (!row) throw new Error('the completed order is missing from the rider history');
 });
 
-check('13. the audit trail covers every lifecycle step', async () => {
+check('13a. Customer Order History retains the completed order', async () => {
+  const res = await mockRes();
+  await orderController.getMyOrders(makeReq({ id: customerId, role: 'customer' }), res);
+  if (res.statusCode !== 200) throw new Error(`my-orders -> ${res.statusCode} ${res.body?.error || ''}`);
+  const row = (res.body.orders || []).find((o) => o.orderId === orderId);
+  if (!row) throw new Error('the completed order is missing from customer order history');
+  if (row.orderStatus !== 'COMPLETED') {
+    throw new Error(`customer history status should be COMPLETED, got ${row.orderStatus}`);
+  }
+});
+
+check('14. the audit trail covers every lifecycle step', async () => {
   const rows = await OrderStatusHistory.find({ orderId: orderDocId }).sort({ createdAt: 1 }).lean();
   const sequence = rows.map((r) => r.newStatus);
   for (const expected of ['PENDING', 'PREPARING', 'READY', 'READY_FOR_DELIVERY', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED', 'COMPLETED']) {
@@ -343,7 +543,7 @@ check('13. the audit trail covers every lifecycle step', async () => {
   }
 });
 
-check('14. every payment path releases the order to the kitchen', async () => {
+check('15. every payment path releases the order to the kitchen', async () => {
   const fs = require('fs');
   const path = require('path');
   const readers = {
@@ -393,6 +593,10 @@ async function runAll() {
   await mongoose.disconnect();
 
   console.log(`\n${passed} passed, ${failures.length} failed`);
+  if (actionTimings.length) {
+    console.log('\nController action timings (local MongoDB test, excludes browser/network):');
+    actionTimings.forEach(({ name, ms }) => console.log(`  ${name}: ${ms.toFixed(1)} ms`));
+  }
   process.exit(failures.length ? 1 : 0);
 })().catch(async (e) => {
   console.error('FATAL', e);

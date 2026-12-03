@@ -24,10 +24,12 @@ if (/mongodb\+srv|:\/\/[^/]*@/.test(process.env.MONGODB_URI || '')) {
 const Order = require('./src/models/Order');
 const User = require('./src/models/User');
 const Delivery = require('./src/models/Delivery');
+const authController = require('./src/controllers/auth.controller');
 
 let passed = 0;
 const failures = [];
 const queue = [];
+const capacityOrderIds = [];
 function check(name, fn) {
   queue.push({ name, fn });
 }
@@ -184,6 +186,8 @@ async function cleanup() {
     User.deleteMany({ email: /@t\.test$/ }),
     Order.deleteMany({ orderId }),
     Delivery.deleteMany({ orderId }),
+    Order.deleteMany({ orderId: { $in: capacityOrderIds } }),
+    Delivery.deleteMany({ orderId: { $in: capacityOrderIds } }),
   ]);
 }
 
@@ -192,13 +196,45 @@ async function cleanup() {
 // ===========================================================================
 
 check('manager assignment persists the staff id on Delivery AND Order', async () => {
+  // Keep stale completed rows in the fixture to verify they do not leak back
+  // into the active rider lists.
+  const source = await Order.findById(orderDocId).lean();
+  for (let i = 0; i < 6; i += 1) {
+    const completedOrderId = `${orderId}-CAPACITY-${i}`;
+    capacityOrderIds.push(completedOrderId);
+    const completedOrder = await Order.create({
+      ...source,
+      _id: undefined,
+      orderId: completedOrderId,
+      clientOrderId: `${completedOrderId}-client`,
+      delivery: undefined,
+      deliveryStaffAssigned: staffId,
+      status: 'ready',
+      orderStatus: 'READY_FOR_DELIVERY',
+    });
+    const completedDelivery = await Delivery.create({
+      order: completedOrder._id,
+      orderId: completedOrderId,
+      customer: customerId,
+      deliveryPerson: staffId,
+      cafeteriaId,
+      status: 'COMPLETED',
+      acceptanceStatus: 'ACCEPTED',
+    });
+    await Order.updateOne({ _id: completedOrder._id }, { $set: { delivery: completedDelivery._id } });
+  }
+
   emitted.length = 0;
   const req = makeReq(freshUser(managerId, 'manager'), { id: orderId });
   req.body = { deliveryStaffId: String(staffId) };
   const res = mockRes();
   await deliveryController.assignDelivery(req, res);
 
-  assert.strictEqual(res.statusCode, 200, `assign failed: ${JSON.stringify(res.body)}`);
+  assert.strictEqual(
+    res.statusCode,
+    200,
+    `manager assignment was blocked by completed records: ${JSON.stringify(res.body)}`
+  );
   assert.strictEqual(res.body.success, true);
 
   // Real MongoDB read-back - not the in-memory object.
@@ -225,6 +261,119 @@ check('delivery:assigned is emitted to the assigned staff personal room', async 
   assert.strictEqual(toUser[0].payload.orderId, orderId, 'payload carries the wrong orderId');
 });
 
+check('logging out preserves the MongoDB assignment and it reloads after login', async () => {
+  const beforeOrder = await Order.findOne({ orderId }).lean();
+  const beforeDelivery = await Delivery.findOne({ orderId }).lean();
+  const logoutRes = mockRes();
+  await authController.logout(makeReq(freshUser(staffId, 'delivery')), logoutRes);
+
+  assert.strictEqual(logoutRes.statusCode, 200, 'logout did not succeed');
+  assert.strictEqual(logoutRes.body.success, true, 'logout response was not successful');
+
+  const afterOrder = await Order.findOne({ orderId }).lean();
+  const afterDelivery = await Delivery.findOne({ orderId }).lean();
+  assert.strictEqual(String(afterOrder._id), String(beforeOrder._id), 'logout changed the order identity');
+  assert.strictEqual(String(afterOrder.deliveryStaffAssigned), String(beforeOrder.deliveryStaffAssigned));
+  assert.strictEqual(afterOrder.orderStatus, beforeOrder.orderStatus, 'logout changed the order status');
+  assert.strictEqual(String(afterDelivery._id), String(beforeDelivery._id), 'logout changed the delivery identity');
+  assert.strictEqual(String(afterDelivery.deliveryPerson), String(beforeDelivery.deliveryPerson));
+  assert.strictEqual(afterDelivery.status, beforeDelivery.status, 'logout changed the delivery status');
+
+  const reloaded = mockRes();
+  await deliveryController.getMyDeliveries(makeReq(freshUser(staffId, 'delivery')), reloaded);
+  assert.ok(
+    reloaded.body.orders.some((order) => order.orderId === orderId),
+    'the assigned order did not reload for the courier after logout/login'
+  );
+
+  const managerBoard = mockRes();
+  await deliveryController.getDeliveryOrders(makeReq(freshUser(managerId, 'manager')), managerBoard);
+  assert.ok(
+    managerBoard.body.orders.some((order) => order.orderId === orderId),
+    'the order disappeared from the manager board after courier logout'
+  );
+});
+
+check('going offline preserves the assigned order for the next authenticated reload', async () => {
+  await deliveryController.markCourierUnavailable(staffId);
+
+  const persistedOrder = await Order.findOne({ orderId }).lean();
+  const persistedDelivery = await Delivery.findOne({ orderId }).lean();
+  assert.strictEqual(String(persistedOrder.deliveryStaffAssigned), String(staffId));
+  assert.strictEqual(String(persistedDelivery.deliveryPerson), String(staffId));
+  assert.strictEqual(persistedDelivery.status, 'ASSIGNED');
+
+  const reloaded = mockRes();
+  await deliveryController.getMyDeliveries(makeReq(freshUser(staffId, 'delivery')), reloaded);
+  assert.ok(
+    reloaded.body.orders.some((order) => order.orderId === orderId),
+    'the assigned order did not reload from MongoDB after going offline'
+  );
+
+  await User.updateOne({ _id: staffId }, { $set: { isAvailable: true } });
+});
+
+check('manager can assign another order when the staff member already has six active deliveries', async () => {
+  const source = await Order.findById(orderDocId).lean();
+  for (let i = 0; i < 6; i += 1) {
+    const activeOrderId = `${orderId}-UNLIMITED-${i}`;
+    capacityOrderIds.push(activeOrderId);
+    const activeOrder = await Order.create({
+      ...source,
+      _id: undefined,
+      orderId: activeOrderId,
+      clientOrderId: `${activeOrderId}-client`,
+      delivery: undefined,
+      deliveryStaffAssigned: staffId,
+      status: 'ready',
+      orderStatus: 'READY_FOR_DELIVERY',
+    });
+    const activeDelivery = await Delivery.create({
+      order: activeOrder._id,
+      orderId: activeOrderId,
+      customer: customerId,
+      deliveryPerson: staffId,
+      cafeteriaId,
+      status: 'ACCEPTED',
+      acceptanceStatus: 'ACCEPTED',
+    });
+    await Order.updateOne({ _id: activeOrder._id }, { $set: { delivery: activeDelivery._id } });
+  }
+
+  const unlimitedOrderId = `${orderId}-UNLIMITED-ASSIGN`;
+  capacityOrderIds.push(unlimitedOrderId);
+  const unlimitedOrder = await Order.create({
+    ...source,
+    _id: undefined,
+    orderId: unlimitedOrderId,
+    clientOrderId: `${unlimitedOrderId}-client`,
+    delivery: undefined,
+    deliveryStaffAssigned: null,
+    status: 'ready',
+    orderStatus: 'READY_FOR_DELIVERY',
+  });
+  const unlimitedDelivery = await Delivery.create({
+    order: unlimitedOrder._id,
+    orderId: unlimitedOrderId,
+    customer: customerId,
+    deliveryPerson: null,
+    cafeteriaId,
+    status: 'REQUESTED',
+  });
+  await Order.updateOne({ _id: unlimitedOrder._id }, { $set: { delivery: unlimitedDelivery._id } });
+
+  const req = makeReq(freshUser(managerId, 'manager'), { id: unlimitedOrderId });
+  req.body = { deliveryStaffId: String(staffId) };
+  const res = mockRes();
+  await deliveryController.assignDelivery(req, res);
+
+  assert.strictEqual(res.statusCode, 200, `assignment failed: ${JSON.stringify(res.body)}`);
+  assert.strictEqual(res.body.success, true);
+  const assigned = await Delivery.findOne({ orderId: unlimitedOrderId }).lean();
+  assert.strictEqual(String(assigned.deliveryPerson), String(staffId));
+  assert.strictEqual(assigned.status, 'ASSIGNED');
+});
+
 check('assigned delivery appears in the assigned rider\'s /deliveries/mine', async () => {
   const req = makeReq(freshUser(staffId, 'delivery'));
   const res = mockRes();
@@ -234,6 +383,34 @@ check('assigned delivery appears in the assigned rider\'s /deliveries/mine', asy
   assert.ok(Array.isArray(res.body.orders), 'orders is not an array');
   const found = res.body.orders.find((o) => o.orderId === orderId);
   assert.ok(found, `assigned delivery missing from /deliveries/mine (got ${res.body.orders.length} orders)`);
+});
+
+check('assigned delivery appears in the delivery staff board assigned bucket', async () => {
+  const res = mockRes();
+  await deliveryController.getDeliveryBoard(makeReq(freshUser(staffId, 'delivery')), res);
+  assert.strictEqual(res.statusCode, 200, `board request failed: ${JSON.stringify(res.body)}`);
+  const found = (res.body.assigned || []).find((o) => o.orderId === orderId);
+  assert.ok(found, 'assigned delivery missing from the staff delivery board');
+  assert.strictEqual(found.deliveryStatus, 'ASSIGNED');
+  assert.strictEqual(String(found.deliveryPersonId), String(staffId));
+});
+
+check('completed Delivery records with stale active Order statuses stay off active lists', async () => {
+  const mine = mockRes();
+  await deliveryController.getMyDeliveries(makeReq(freshUser(staffId, 'delivery')), mine);
+  assert.strictEqual(mine.statusCode, 200);
+  assert.ok(
+    !mine.body.orders.some((order) => order.orderId.startsWith(`${orderId}-CAPACITY-`)),
+    'completed Delivery records leaked into /deliveries/mine because their Order status was stale'
+  );
+
+  const board = mockRes();
+  await deliveryController.getDeliveryBoard(makeReq(freshUser(staffId, 'delivery')), board);
+  assert.strictEqual(board.statusCode, 200);
+  assert.ok(
+    !(board.body.assigned || []).some((order) => order.orderId.startsWith(`${orderId}-CAPACITY-`)),
+    'completed Delivery records leaked into the active assigned bucket'
+  );
 });
 
 check('the delivery is NOT leaked to a different rider', async () => {
@@ -338,12 +515,7 @@ check('every delivery state is reported distinctly (req 13)', async () => {
   assert.strictEqual(all.size, 3, `states collapsed into ${[...all].join(',')}`);
 });
 
-check('a delivered order stays active until completed, then moves to history', async () => {
-  // DELIVERED is proven handover but NOT terminal: the courier still owns the
-  // order and closes it out with one more tap. It must therefore stay on the
-  // active list - if it left there, the Complete Delivery button would have no
-  // row left to sit on and the order could never be finalised. COMPLETED is the
-  // state that moves it to history.
+check('a delivered order stays active until completion and appears in history', async () => {
   const otpRes = mockRes();
   await deliveryController.generateOtp(makeReq(freshUser(staffId, 'delivery'), { id: orderId }), otpRes);
   assert.strictEqual(otpRes.statusCode, 200, `generateOtp failed: ${JSON.stringify(otpRes.body)}`);
@@ -361,18 +533,17 @@ check('a delivered order stays active until completed, then moves to history', a
   const afterDeliver = mockRes();
   await deliveryController.getMyDeliveries(makeReq(freshUser(staffId, 'delivery')), afterDeliver);
   const activeRow = afterDeliver.body.orders.find((o) => o.orderId === orderId);
-  assert.ok(activeRow, 'a delivered order vanished from the active list before it was completed');
-  assert.strictEqual(
-    String(activeRow.deliveryStatus).toUpperCase(),
-    'DELIVERED',
-    `the active row should read DELIVERED, got ${activeRow.deliveryStatus}`
-  );
+  assert.ok(activeRow, 'a delivered order should stay in the queue until completion is confirmed');
+  assert.strictEqual(activeRow.deliveryStatus, 'DELIVERED');
 
   const histBefore = mockRes();
   await deliveryController.getMyDeliveryHistory(makeReq(freshUser(staffId, 'delivery')), histBefore);
-  assert.ok(
-    !histBefore.body.orders.find((o) => o.orderId === orderId),
-    'an unfinished (DELIVERED) order is already in history: active and history overlap'
+  const deliveredHistoryRow = histBefore.body.orders.find((o) => o.orderId === orderId);
+  assert.ok(deliveredHistoryRow, 'delivered order missing from history');
+  assert.strictEqual(
+    String(deliveredHistoryRow.deliveryStatus).toUpperCase(),
+    'DELIVERED',
+    `history row should read DELIVERED, got ${deliveredHistoryRow.deliveryStatus}`
   );
 
   // The courier's final tap.

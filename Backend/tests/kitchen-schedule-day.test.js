@@ -18,6 +18,11 @@
  */
 const assert = require('assert');
 const Module = require('module');
+const {
+  getEthiopiaDateParts,
+  ethiopiaDateAt,
+  getShiftDisplayStatus,
+} = require('../src/utils/kitchenShifts');
 
 let pass = 0;
 let fail = 0;
@@ -39,6 +44,7 @@ const STAFF_ID = 'chef-1';
 function loadController(script) {
   const originalLoad = Module._load;
   const calls = [];
+  delete require.cache[require.resolve('../src/models/KitchenShift')];
 
   // findOne resolves a DOCUMENT or null - never an array. Returning [] there
   // is truthy, which is what made an "empty roster" look like a real shift made
@@ -86,36 +92,33 @@ function fakeRes() {
   return res;
 }
 
-const shift = (type, startHour, over) => Object.assign({
+const shift = (type, startHour, endHour, over) => Object.assign({
   _id: `id-${type}`,
   staffId: { _id: STAFF_ID, name: 'Cook' },
   shiftType: type,
-  startTime: new Date(2026, 8, 26, startHour, 0, 0),
-  endTime: new Date(2026, 8, 26, startHour + 4, 0, 0),
+  startTime: ethiopiaDateAt(getEthiopiaDateParts(), startHour),
+  endTime: ethiopiaDateAt(getEthiopiaDateParts(), endHour),
   status: 'scheduled',
   clockInTime: null,
   clockOutTime: null,
 }, over || {});
-
-// The in-progress window query matches { startTime: { $lte }, $or:[...] }
-const IN_PROGRESS = (f) => f && f.$or && f.$lte_check !== false && String(f.startTime && f.startTime.$lte) === 'lte';
 
 (async () => {
   console.log('========== KITCHEN SCHEDULE - CURRENT SHIFT SHOWS THE DAY ==========');
   console.log('');
 
   const day = [
-    shift('evening', 16),
-    shift('morning', 8),
-    shift('afternoon', 12),
+    shift('evening', 17, 22),
+    shift('evening', 17, 22, { _id: 'duplicate-evening' }),
+    shift('morning', 8, 12, { status: 'active' }),
+    shift('afternoon', 12, 17),
   ];
 
-  // Script each ladder rung by matching the shape of its filter.
+  // Script each selection rung by matching the shape of its filter.
   const script = [
     { match: (f) => f && f.clockInTime, rows: [] },                       // clocked-in
-    { match: (f) => f && f.$or && f.startTime && f.startTime.$lte, rows: [day[0]] }, // in progress
     { match: (f) => f && f.startTime && f.startTime.$gt, rows: [] },       // next
-    { match: (f) => f && !f.startTime && !f.status, rows: [] },           // last (no time filter)
+    { match: (f) => f && !f.startTime && !f.status, rows: [day[0]] },     // last (no time filter)
     { match: () => true, rows: day },                                     // day list
   ];
 
@@ -131,6 +134,7 @@ const IN_PROGRESS = (f) => f && f.$or && f.$lte_check !== false && String(f.star
 
   check('ALL THREE shift types are returned for the day', () => {
     const types = res.body.dayShifts.map((s) => s.shiftType);
+    assert.strictEqual(res.body.dayShifts.length, 3, 'duplicate shift records must not create extra cards');
     ['morning', 'afternoon', 'evening'].forEach((t) =>
       assert.ok(types.includes(t), `${t} is missing from ${JSON.stringify(types)}`));
   });
@@ -139,6 +143,32 @@ const IN_PROGRESS = (f) => f && f.$or && f.$lte_check !== false && String(f.star
     assert.deepStrictEqual(res.body.dayShifts.map((s) => s.shiftType),
       ['morning', 'afternoon', 'evening'],
       JSON.stringify(res.body.dayShifts.map((s) => s.shiftType)));
+  });
+
+  check('the three shifts use the fixed schedule', () => {
+    const getHour = (date) => Number(new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Addis_Ababa',
+      hour: 'numeric',
+      hourCycle: 'h23',
+    }).format(new Date(date)));
+    assert.deepStrictEqual(
+      res.body.dayShifts.map((s) => [
+        s.shiftType,
+        getHour(s.startTime),
+        getHour(s.endTime),
+      ]),
+      [
+        ['morning', 8, 12],
+        ['afternoon', 12, 17],
+        ['evening', 17, 22],
+      ]
+    );
+  });
+
+  check('displayed status is derived from Ethiopia time, separate from clock status', () => {
+    const morning = res.body.dayShifts.find((s) => s.shiftType === 'morning');
+    assert.strictEqual(morning.status, getShiftDisplayStatus(morning));
+    assert.strictEqual(morning.operationalStatus, 'active');
   });
 
   check('every findOne is explicitly sorted (never an unsorted findOne)', () => {
@@ -158,7 +188,7 @@ const IN_PROGRESS = (f) => f && f.$or && f.$lte_check !== false && String(f.star
   });
 
   check('the reason explains WHICH rung answered', () => {
-    assert.ok(['clocked_in', 'in_progress', 'upcoming', 'last'].includes(res.body.reason),
+    assert.ok(['clocked_in', 'live', 'upcoming', 'last'].includes(res.body.reason),
       `unexpected reason: ${res.body.reason}`);
   });
 
@@ -197,7 +227,6 @@ const IN_PROGRESS = (f) => f && f.$or && f.$lte_check !== false && String(f.star
   }
 
   await Promise.all(pendingChecks);
-  void IN_PROGRESS;
 
   console.log('');
   console.log(`PASS: ${pass}  FAIL: ${fail}`);

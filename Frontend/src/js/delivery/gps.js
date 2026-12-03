@@ -188,17 +188,6 @@ class DeliveryGpsTracker {
     if (!fresh && this.permission.known) return this.permission;
     const result = await queryGeolocationPermission();
     this.permission = result;
-    // Becoming un-blocked (the user allowed it in site settings) must make the
-    // Retry button live again, so clear the block and let the UI repaint.
-    if (result.state === PERMISSION_STATE.GRANTED) {
-      this.trackers.forEach((state) => {
-        if (!state.blocked) return;
-        state.blocked = false;
-        state.error = null;
-        state.status = "stopped";
-      });
-      this._notify();
-    }
     return this.permission;
   }
 
@@ -503,7 +492,7 @@ class DeliveryGpsTracker {
     this._permissionWatch = watchGeolocationPermission(() => {
       // Drop the cached answer so the next explicit start/retry re-reads it.
       this.permission = { state: PERMISSION_STATE.UNKNOWN, known: false, reason: null };
-      this.refreshPermission({ fresh: true });
+      this.refreshPermission({ fresh: true }).then(() => this._notify());
     });
   }
 

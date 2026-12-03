@@ -5,6 +5,12 @@ const Notification = require('../models/Notification');
 const { FEEDBACK_STATUS, MESSAGES, HTTP_STATUS } = require('../config/constants');
 const { logAction } = require('../utils/audit');
 
+function runDetached(label, task) {
+  void Promise.resolve()
+    .then(task)
+    .catch((error) => console.warn(`${label}:`, error.message));
+}
+
 /**
 
 * @desc    Submit feedback for an order
@@ -16,8 +22,30 @@ const { logAction } = require('../utils/audit');
 * Response: { success, feedback }
 */
 exports.submitFeedback = async (req, res) => {
+  const { orderId, rating, comment, category, dishName, submissionKey } = req.body;
   try {
-    const { orderId, rating, comment, category, dishName } = req.body;
+    const userId = req.user.id || req.user._id;
+
+    if (submissionKey) {
+      const existingSubmission = await Feedback.findOne({ userId, submissionKey }).select('+submissionKey');
+      if (existingSubmission) {
+        return res.status(HTTP_STATUS.OK).json({
+          success: true,
+          message: 'Feedback was already saved',
+          feedback: {
+            id: existingSubmission._id,
+            userId: String(existingSubmission.userId),
+            orderId: orderId || null,
+            rating: existingSubmission.rating,
+            comment: existingSubmission.comment,
+            category: existingSubmission.category,
+            dishName: existingSubmission.dishName,
+            status: existingSubmission.status,
+            createdAt: existingSubmission.createdAt,
+          },
+        });
+      }
+    }
 
     // ✅ Validate rating (required)
     if (!rating) {
@@ -38,15 +66,25 @@ exports.submitFeedback = async (req, res) => {
 
     // ✅ Validate order if provided (feedback can also be given without an order)
     let orderRef = null;
+    let resolvedOrderId = null;
     if (orderId) {
-      const order = await Order.findOne({ orderId: orderId });
+      const orderLookup = [{ orderId: orderId }];
+      if (/^[0-9a-fA-F]{24}$/.test(orderId)) orderLookup.push({ _id: orderId });
+      const order = await Order.findOne({ $or: orderLookup });
       if (!order) {
         return res.status(HTTP_STATUS.NOT_FOUND).json({
           success: false,
           error: 'Order not found',
         });
       }
+      if (String(order.userId) !== String(userId)) {
+        return res.status(HTTP_STATUS.FORBIDDEN).json({
+          success: false,
+          error: 'You can only submit feedback for your own order',
+        });
+      }
       orderRef = order._id;
+      resolvedOrderId = order.orderId;
 
       // ✅ Check if feedback already exists for this order
       const existingFeedback = await Feedback.findOne({
@@ -63,23 +101,25 @@ exports.submitFeedback = async (req, res) => {
 
     // ✅ Create feedback
     const feedback = await Feedback.create({
-      userId: req.user.id,
+      userId,
       orderId: orderRef,
       rating: rating,
       comment: comment || '',
       category: category || 'Food Quality',
       dishName: dishName || '',
       status: FEEDBACK_STATUS.PENDING,
+      ...(submissionKey ? { submissionKey } : {}),
     });
 
-    // ✅ Audit feedback submission
-    await logAction({
+    // The feedback document is already durable. Audit logging must not turn a
+    // successful save into a failed response that tempts the client to retry.
+    runDetached('Could not audit feedback submission', () => logAction({
       req,
       action: 'FEEDBACK_SUBMITTED',
       entityType: 'Feedback',
       entityId: String(feedback._id),
       description: `${req.user.name || 'Customer'} submitted ${rating}-star feedback (${category || 'Food Quality'})`,
-    });
+    }));
 
     // ✅ Real-time to admin dashboard
     try {
@@ -104,6 +144,8 @@ exports.submitFeedback = async (req, res) => {
 
       feedback: {
         id: feedback._id,
+        userId: String(feedback.userId),
+        orderId: resolvedOrderId,
         rating: feedback.rating,
         comment: feedback.comment,
         category: feedback.category,
@@ -113,6 +155,29 @@ exports.submitFeedback = async (req, res) => {
       },
     });
   } catch (error) {
+    if (error && error.code === 11000 && submissionKey) {
+      const existingSubmission = await Feedback.findOne({
+        userId: req.user.id || req.user._id,
+        submissionKey,
+      }).select('+submissionKey');
+      if (existingSubmission) {
+        return res.status(HTTP_STATUS.OK).json({
+          success: true,
+          message: 'Feedback was already saved',
+          feedback: {
+            id: existingSubmission._id,
+            userId: String(existingSubmission.userId),
+            orderId: orderId || null,
+            rating: existingSubmission.rating,
+            comment: existingSubmission.comment,
+            category: existingSubmission.category,
+            dishName: existingSubmission.dishName,
+            status: existingSubmission.status,
+            createdAt: existingSubmission.createdAt,
+          },
+        });
+      }
+    }
     console.error('❌ Submit Feedback Error:', error);
 
     res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({
@@ -144,6 +209,7 @@ exports.getMyFeedback = async (req, res) => {
       count: feedback.length,
       feedback: feedback.map((fb) => ({
         id: fb._id,
+        userId: String(fb.userId),
 
         orderId: fb.orderId?.orderId || 'N/A',
         rating: fb.rating,
@@ -188,7 +254,7 @@ exports.getAllFeedback = async (req, res) => {
 
     // ✅ Build filter
     let filter = {};
-    if (status && status !== 'all') filter.status = status;
+    if (status && String(status).toLowerCase() !== 'all') filter.status = String(status).toUpperCase();
     if (rating) filter.rating = parseInt(rating);
     if (search && String(search).trim()) {
       const term = String(search).trim();
@@ -198,7 +264,12 @@ exports.getAllFeedback = async (req, res) => {
         { dishName: { $regex: term, $options: 'i' } },
       ];
     }
-    if (date) filter.createdAt = { $regex: date };
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const start = new Date(`${date}T00:00:00.000Z`);
+      const end = new Date(start);
+      end.setUTCDate(end.getUTCDate() + 1);
+      filter.createdAt = { $gte: start, $lt: end };
+    }
 
     // ✅ Pagination
     const skip = (parseInt(page) - 1) * parseInt(limit);
@@ -317,10 +388,10 @@ exports.updateFeedbackStatus = async (req, res) => {
   try {
     const { status } = req.body;
 
-    if (!['RESOLVED', 'ARCHIVED'].includes(status)) {
+    if (!['PENDING', 'REVIEWED', 'RESOLVED', 'ARCHIVED'].includes(status)) {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({
         success: false,
-        error: 'status must be RESOLVED or ARCHIVED',
+        error: 'status must be PENDING, REVIEWED, RESOLVED, or ARCHIVED',
       });
     }
 
@@ -339,19 +410,29 @@ exports.updateFeedbackStatus = async (req, res) => {
     await feedback.save();
 
     // Audit trail for the resolution action (no PII beyond the id/rating).
-    const { logAction } = require('../utils/audit');
-    await logAction({
+    runDetached('Could not audit feedback status update', () => logAction({
       req,
       action: 'FEEDBACK_UPDATED',
       entityType: 'Feedback',
       entityId: String(feedback._id),
-      description: `Feedback ${status === 'RESOLVED' ? 'marked as resolved' : 'archived'} (rating ${feedback.rating})`,
+      description: `Feedback status changed to ${status} (rating ${feedback.rating})`,
       result: 'SUCCESS',
-    });
+    }));
+
+    try {
+      const { emitSocketEvent } = require('../utils/socket');
+      emitSocketEvent(`user:${feedback.userId}`, 'feedback:status', {
+        id: String(feedback._id),
+        status: feedback.status,
+        processedAt: feedback.processedAt,
+      });
+    } catch (socketError) {
+      console.warn('Socket emit failed for feedback status update:', socketError.message);
+    }
 
     res.status(HTTP_STATUS.OK).json({
       success: true,
-      message: status === 'RESOLVED' ? 'Feedback marked as processed' : 'Feedback archived',
+      message: `Feedback status changed to ${status.toLowerCase()}`,
       feedback: {
         id: feedback._id,
         status: feedback.status,
@@ -414,33 +495,17 @@ exports.replyToFeedback = async (req, res) => {
     await feedback.save();
 
     const { logAction } = require('../utils/audit');
-    await logAction({
+    runDetached('Could not audit feedback reply', () => logAction({
       req,
       action: 'FEEDBACK_UPDATED',
       entityType: 'Feedback',
       entityId: String(feedback._id),
       description: `Reply sent to feedback (rating ${feedback.rating})`,
       result: 'SUCCESS',
-    });
+    }));
 
-    // Tell the customer their reply landed. Without this the customer page
-    // only ever learned about a new reply on a full page reload, because
-    // nothing emitted the `notification:new` frame the feedback page listens
-    // for. Best-effort: a notification failure must not fail the reply.
-    try {
-      const { notifyUser } = require('../utils/notification');
-      await notifyUser(feedback.userId, {
-        title: 'Reply to your feedback',
-        message: `Our team replied to your feedback: "${feedback.reply}"`,
-        type: 'system',
-        link: '/src/pages/customer/feedback.html',
-      });
-    } catch (notifyError) {
-      console.warn('Feedback reply notification failed:', notifyError.message);
-    }
-
-    // Direct feedback frame for the customer page, so the reply is rendered
-    // the moment it is sent rather than after a notification round-trip.
+    // Deliver the saved reply directly to the customer's private room before
+    // doing the slower notification persistence work.
     try {
       const { emitSocketEvent } = require('../utils/socket');
       emitSocketEvent(`user:${feedback.userId}`, 'feedback:reply', {
@@ -451,6 +516,18 @@ exports.replyToFeedback = async (req, res) => {
       });
     } catch (_) {
       /* realtime is best effort */
+    }
+
+    try {
+      const { notifyUser } = require('../utils/notification');
+      await notifyUser(feedback.userId, {
+        title: 'Reply to your feedback',
+        message: `Our team replied to your feedback: "${feedback.reply}"`,
+        type: 'system',
+        link: '/src/pages/customer/feedback.html',
+      });
+    } catch (notifyError) {
+      console.warn('Feedback reply notification failed:', notifyError.message);
     }
 
     res.status(HTTP_STATUS.OK).json({
@@ -550,6 +627,9 @@ exports.getFeedbackStats = async (req, res) => {
     const pending = await Feedback.countDocuments({
       status: FEEDBACK_STATUS.PENDING,
     });
+    const reviewed = await Feedback.countDocuments({
+      status: FEEDBACK_STATUS.REVIEWED,
+    });
     const approved = await Feedback.countDocuments({
       status: FEEDBACK_STATUS.APPROVED,
     });
@@ -580,6 +660,7 @@ exports.getFeedbackStats = async (req, res) => {
       stats: {
         totalFeedback,
         pending,
+        reviewed,
         approved,
         rejected,
         unread,

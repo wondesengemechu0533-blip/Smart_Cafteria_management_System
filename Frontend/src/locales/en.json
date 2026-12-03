@@ -1095,6 +1095,8 @@
   "error_order_not_found": "Order not found.",
   "error_payment_failed": "Payment failed. Please try again.",
   "error_phone_exists": "An account with this phone number already exists.",
+  "error_username_exists": "An account with this username already exists.",
+  "error_user_exists": "An account with this email, phone, or username already exists.",
   "error_print_receipt": "Failed to print receipt",
   "error_process_cancellation": "Failed to process cancellation",
   "error_process_refund": "Failed to process refund",

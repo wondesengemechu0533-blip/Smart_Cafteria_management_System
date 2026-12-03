@@ -38,13 +38,9 @@
                 <div class="stat-card"><div class="num" id="statReady">0</div><div class="lbl" data-i18n="delivery_stat_ready">Ready for Pickup</div></div>
                 <div class="stat-card"><div class="num" id="statOut">0</div><div class="lbl" data-i18n="delivery_stat_out">Out for Delivery</div></div>
                 <div class="stat-card"><div class="num" id="statArrived">0</div><div class="lbl" data-i18n="delivery_stat_arrived">Arrived</div></div>
-                <div class="stat-card"><div class="num" id="statAwaitingComplete">0</div><div class="lbl" data-i18n="delivery_stat_awaiting_complete">Delivered</div></div>
-                <div class="stat-card"><div class="num" id="statCompleted">0</div><div class="lbl" data-i18n="delivery_stat_completed_past">Completed</div></div>
-                <!-- Unassigned, kitchen-ready orders ANY rider can claim. Counted
-                     separately from "Assigned to Me" so the tiles always add up to
-                     the number of cards actually on the board. -->
+                <div class="stat-card"><div class="num" id="statCompleted">0</div><div class="lbl" data-i18n="delivery_stat_completed_past">Completed Deliveries</div></div>
+                <!-- Unassigned, kitchen-ready orders ANY rider can claim. -->
                 <div class="stat-card"><div class="num" id="statAvailable">0</div><div class="lbl" data-i18n="delivery_stat_available">Ready to Claim</div></div>
-                <div class="stat-card"><div class="num" id="statAssignedMe">0</div><div class="lbl" data-i18n="delivery_stat_assigned_me">Assigned to Me</div></div>
             </div>
 
             <!-- Overview map: every visible delivery destination plus the rider's
@@ -66,8 +62,6 @@
                 <button type="button" class="tab-btn" data-filter="picked"><span data-i18n="delivery_filter_picked">Picked Up</span> <span class="tab-count" data-tab-count="picked">&#8211;</span></button>
                 <button type="button" class="tab-btn" data-filter="out"><span data-i18n="delivery_filter_out">Out for Delivery</span> <span class="tab-count" data-tab-count="out">&#8211;</span></button>
                 <button type="button" class="tab-btn" data-filter="arrived"><span data-i18n="delivery_filter_arrived">Arrived</span> <span class="tab-count" data-tab-count="arrived">&#8211;</span></button>
-                <button type="button" class="tab-btn" data-filter="delivered"><span data-i18n="delivery_filter_delivered">Delivered</span> <span class="tab-count" data-tab-count="delivered">&#8211;</span></button>
-                <button type="button" class="tab-btn" data-filter="past"><span data-i18n="delivery_filter_past">Completed</span> <span class="tab-count" data-tab-count="past">&#8211;</span></button>
             </div>
 
             <div class="section-title"><h3><i class="fa-solid fa-boxes-stacked" style="color:#f97316;"></i> <span>Delivery Queue</span></h3></div>

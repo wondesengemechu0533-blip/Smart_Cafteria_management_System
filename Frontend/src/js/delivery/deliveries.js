@@ -15,8 +15,8 @@
  * order appeared for exactly one rider and for nobody else - the reported
  * "new delivery orders do not appear in Active Deliveries".
  *
- * A delivery stays on this list until the courier completes it: DELIVERED means
- * the handover is proven, not that the job is closed.
+ * Proof of delivery immediately completes the order. Completed, failed, and
+ * cancelled orders are kept out and remain available in History.
  *
  * Real-time updates via the 'delivery' socket room.
  */
@@ -43,11 +43,10 @@ import {
     itemsChips,
     deliveryAddress,
     deliveryPhone,
-    deliveryCoords,
+    navUrl,
     getMyUserId,
     isAssignedToMe,
     statusClass,
-    navUrl,
     apiErrorMessage,
     setRefreshLoading
 } from "./shared.js";
@@ -59,6 +58,12 @@ function __registerLangChange(fn) {
   window.addEventListener('languageChanged', fn);
 }
 
+function isActiveUndelivered(order) {
+    const closedStatuses = ["completed", "failed", "cancelled"];
+    return [order?.status, order?.orderStatus, order?.deliveryStatus]
+        .every((status) => !closedStatuses.includes(normalizeStatus(status)));
+}
+
 const $ = (id) => document.getElementById(id);
 
 function isAmharic() {
@@ -66,11 +71,8 @@ function isAmharic() {
 }
 
 let orders = [];
-// Finished work is deliberately absent from the active queue above, so it is
-// fetched separately and rendered read-only under the "past" filter. Keeping it
-// in its own array is what stops completed rows from ever reaching the GPS
-// tracker, the stage buttons, or the "Assigned to Me" count.
-let pastOrders = [];
+const lastAppliedDeliveryStates = new Map();
+let completedTransitions = 0;
 // Unassigned, kitchen-ready orders awaiting dispatch, served as the `available`
 // half of GET /deliveries/board. Claimable by ANY eligible rider, which is what
 // makes a newly dispatched order visible to every courier immediately instead
@@ -85,6 +87,7 @@ let boardDiagnostics = null;
 // once the banner is dismissed.
 let loadErrorStatus = null;
 let lastLoadError = null;
+let boardFallbackWarning = null;
 let currentFilter = "all";
 // The `?orderId=` deep link may only reshape the filter ONCE, when the page is
 // first built. It used to be re-applied on every render(), which meant the
@@ -184,6 +187,9 @@ function stageIndex(n) {
 }
 
 function stageTracker(n, isUnclaimed = false) {
+    if (n === "reassignment_required") {
+        return `<div class="d-stages halted"><span class="d-stage-label">${esc(statusLabel(n))}</span></div>`;
+    }
     // A cancelled/failed delivery is not on the happy path; never draw a
     // progress bar that implies it is still moving forward.
     if (n === "cancelled" || n === "failed") {
@@ -242,6 +248,7 @@ function isAvailableOrder(order) {
 }
 
 function deliveryCard(order) {
+    if (!isActiveUndelivered(order)) return "";
     // The delivery state machine is authoritative: ASSIGNED / ACCEPTED are both
     // mirrored onto the Order as PENDING, so order.status alone would render a
     // brand-new assignment as "Pending".
@@ -252,7 +259,6 @@ function deliveryCard(order) {
     const isPicked = n === "picked_up";
     const isOut = n === "out_for_delivery";
     const isArrived = n === "arrived";
-    const isDelivered = n === "delivered";
     const isAssigned = n === "assigned" || n === "requested";
     const isAccepted = n === "accepted";
     const isPendingKitchen = kitchenState === "pending" || kitchenState === "preparing";
@@ -261,18 +267,15 @@ function deliveryCard(order) {
     const isAvailable = isAvailableOrder(order);
     const address = deliveryAddress(order);
     const phone = deliveryPhone(order);
-    const coords = deliveryCoords(order);
-    const nav = navUrl(order);
-    const navBtn = nav
-        ? `<a class="btn-action btn-nav" href="${esc(nav)}" target="_blank" rel="noopener">
-            <i class="fa-solid fa-diamond-turn-right"></i> ${esc(tr("delivery_navigate", "Navigate"))}
-        </a>`
-        : "";
-
-    let actions = navBtn;
+    const navigateUrl = navUrl(order);
+    let actions = "";
     if (isManager) {
         actions += `<button class="btn-action btn-assign" data-action="assign" data-order="${esc(order.orderId)}">
             <i class="fa-solid fa-truck-loading"></i> ${esc(tr("delivery_assign_staff", "Assign Staff"))}
+        </button>`;
+    } else if (isAvailable && n === "reassignment_required") {
+        actions = `<button class="btn-action btn-disabled" disabled>
+            <i class="fa-solid fa-clock"></i> ${esc(tr("delivery_reassignment_waiting", "A manager is assigning another delivery staff member"))}
         </button>`;
     } else if (isAvailable) {
         // Unassigned but ready for delivery - show Claim button
@@ -294,15 +297,8 @@ function deliveryCard(order) {
         actions = `<button class="btn-action btn-pickup" data-action="pickup" data-order="${esc(order.orderId)}">
             <i class="fa-solid fa-box-open"></i> ${esc(tr("delivery_pick_up", "Pick Up"))}
         </button>`;
-    } else if (mine && acceptance === "accepted" && isPendingKitchen) {
-        actions = `<button class="btn-action btn-disabled" disabled>
-            <i class="fa-solid fa-clock"></i> ${esc(tr("delivery_waiting_kitchen", "Waiting for Kitchen"))}
-        </button>`;
-    } else if (mine && isAccepted && isAssigned) {
-        // Accepted, but the kitchen has not marked it ready yet.
-        actions = `<button class="btn-action btn-disabled" disabled>
-            <i class="fa-solid fa-clock"></i> ${esc(tr("delivery_waiting_kitchen", "Waiting for Kitchen"))}
-        </button>`;
+    } else if (mine && acceptance === "accepted" && (isPendingKitchen || (isAccepted && isAssigned))) {
+        actions = "";
     } else if (isPicked && mine) {
         actions = `<button class="btn-action btn-go" data-action="out" data-order="${esc(order.orderId)}">
             <i class="fa-solid fa-truck-fast"></i> ${esc(tr("delivery_start_delivery", "Start Delivery"))}
@@ -314,12 +310,6 @@ function deliveryCard(order) {
     } else if (isArrived && mine) {
         actions = `<button class="btn-action btn-done" data-action="delivered" data-order="${esc(order.orderId)}">
             <i class="fa-solid fa-circle-check"></i> ${esc(tr("delivery_mark_delivered", "Mark Delivered"))}
-        </button>`;
-    } else if (isDelivered && mine) {
-        // Handover proven. This last step is what actually finalises the order,
-        // so the delivery stays on this queue until the courier taps it.
-        actions = `<button class="btn-action btn-done" data-action="complete" data-order="${esc(order.orderId)}">
-            <i class="fa-solid fa-flag-checkered"></i> ${esc(tr("delivery_mark_completed", "Complete Delivery"))}
         </button>`;
     } else if (isReady && n !== "requested" && !mine) {
         actions = `<button class="btn-action btn-disabled" disabled>
@@ -347,9 +337,9 @@ function deliveryCard(order) {
     // Report Problem modal: a rider in danger must not have to open a form.
     const sosBtn = sosButtonHtml(order, mine);
     // Surface an open problem / manager hold straight on the card.
-    const issue = canReport || order.openIssueCount
+    const issue = order.deliveryIssue || (canReport || order.openIssueCount
         ? { status: (order.issueStatus || (order.openIssueCount ? "OPEN" : null)), deliveryOnHold: order.deliveryOnHold, issueType: order.issueType }
-        : null;
+        : null);
     const issueLine = issue && (issue.status || issue.deliveryOnHold) ? issueBadge(issue) : "";
 
     // GPS panel for MY active deliveries. Rendered from pickup onwards with
@@ -374,15 +364,15 @@ function deliveryCard(order) {
                      permission was actually refused; hidden otherwise. -->
                 <div data-gps-help="${esc(order.orderId)}" style="display:none;"></div>
                 <div class="gps-status" data-live-gps="${esc(order.orderId)}"></div>
-                ${gpsMapHtml(order.orderId)}
+                ${gpsMapHtml(order.orderId, mine && acceptance === "accepted" && isReady, navigateUrl)}
             </div>`
             : "";
 
     return `
-        <div class="delivery-card ${isOut ? "out" : isPicked ? "picked" : isArrived ? "arrived" : isDelivered ? "delivered" : isReady ? "active" : ""}" data-order="${esc(order.orderId)}">
+        <div class="delivery-card ${isOut ? "out" : isPicked ? "picked" : isArrived ? "arrived" : isReady ? "active" : ""}" data-order="${esc(order.orderId)}">
             <div class="d-card-head">
                 <h4><i class="fa-solid fa-hashtag"></i> ${esc(order.orderId)}</h4>
-                <span class="status-chip ${statusClass(isAvailable ? "ready_for_delivery" : n)}">${esc(isAvailable ? tr("delivery_status_ready_for_delivery", "Ready for Delivery") : statusLabel(n))}</span>
+                <span class="status-chip ${statusClass(isAvailable && n !== "reassignment_required" ? "ready_for_delivery" : n)}">${esc(isAvailable && n !== "reassignment_required" ? tr("delivery_status_ready_for_delivery", "Ready for Delivery") : statusLabel(n))}</span>
                 ${paymentChip(order)}
             </div>
             <div class="d-card-body">
@@ -392,7 +382,6 @@ function deliveryCard(order) {
                     ${order.deliveryInfo && order.deliveryInfo.note ? "<br><small><strong>" + esc(tr("delivery_note", "Note:")) + "</strong> " + esc(order.deliveryInfo.note) + "</small>" : ""}
                 </div>
                 ${addressDetails(order)}
-                ${coords ? `<div class="addr-coords"><i class="fa-solid fa-satellite-dish"></i> <small><strong>GPS:</strong> ${esc(coords)}</small></div>` : ""}
                 ${readyTime(order)}
                 ${assignedTime(order)}
                 ${liveLocationLine(order)}
@@ -415,7 +404,6 @@ function matchesFilter(o) {
     if (currentFilter === "picked") return n === "picked_up";
     if (currentFilter === "out") return n === "out_for_delivery";
     if (currentFilter === "arrived") return n === "arrived";
-    if (currentFilter === "delivered") return n === "delivered";
     return true;
 }
 
@@ -475,17 +463,14 @@ function isAwaitingPickup(o) {
  */
 function tabCounts() {
     const counts = {};
-    const live = orders;
-    // Ready count includes both assigned orders awaiting pickup AND available (unassigned) orders
-    counts.ready = live.filter(isAwaitingPickup).length;
-    counts.picked = live.filter((o) => deliveryState(o) === "picked_up").length;
-    counts.out = live.filter((o) => deliveryState(o) === "out_for_delivery").length;
-    counts.arrived = live.filter((o) => deliveryState(o) === "arrived").length;
-    counts.delivered = live.filter((o) => deliveryState(o) === "delivered").length;
-    counts.past = pastOrders.length;
-    // "All" is the live queue only - finished work has its own tab, so this
-    // number always equals the number of cards under "All".
-    counts.all = live.length;
+    const active = dedupeDeliveries([...orders, ...availableOrders]);
+    const ready = active.filter(isAwaitingPickup);
+    counts.ready = ready.length;
+    counts.picked = orders.filter((o) => deliveryState(o) === "picked_up").length;
+    counts.out = orders.filter((o) => deliveryState(o) === "out_for_delivery").length;
+    counts.arrived = orders.filter((o) => deliveryState(o) === "arrived").length;
+    // A delivery leaves the queue only after completion is confirmed.
+    counts.all = active.length;
     if (loadFailed) {
         // Same shape, every value unknown: the queue may well have work in it.
         Object.keys(counts).forEach((k) => { counts[k] = null; });
@@ -527,7 +512,9 @@ function renderTabs() {
  * matchesFilter() so the tab rules stay in one place.
  */
 function viewSource() {
-    return currentFilter === "past" ? pastOrders : orders;
+    if (currentFilter === "all") return dedupeDeliveries([...orders, ...availableOrders]);
+    if (currentFilter === "ready") return dedupeDeliveries([...orders, ...availableOrders]);
+    return orders;
 }
 
 // Order ids where THIS authenticated delivery person has an active delivery
@@ -560,9 +547,7 @@ function linkedOrderId() {
 /** Drop any active status filter so the linked order is guaranteed to render. */
 function ensureLinkedOrderVisible(orderId) {
     if (!orderId || linkedOrderReconciled) return;
-    // Reconcile at most once. After that the courier owns the filter: a later
-    // click on "Completed" (which reads pastOrders and therefore cannot contain
-    // a live order) must stay put instead of being bounced back to "All".
+    // Reconcile at most once. After that the courier owns the filter.
     linkedOrderReconciled = true;
     if (currentFilter === "all") return;
     // Hidden by this tab rather than genuinely gone: it may be the wrong stage,
@@ -598,26 +583,21 @@ const FILTER_EMPTY = {
     picked: ["delivery_empty_picked", "No deliveries have been picked up yet."],
     out: ["delivery_empty_out", "No deliveries are out for delivery right now."],
     arrived: ["delivery_empty_arrived", "No deliveries have arrived yet."],
-    delivered: ["delivery_empty_delivered", "No deliveries are waiting to be completed."],
-    past: ["delivery_empty_past", "No completed deliveries yet."],
-    // A rider with nothing assigned gets the plain, honest answer, plus the
-    // Available section below (when unassigned ready orders exist) so the page
-    // is never a dead end. Never a demo row: the queue only ever holds real,
-    // assigned, database-backed orders.
-    all: ["delivery_empty_none", "No deliveries assigned to you yet"],
+    // The queue is intentionally limited to fresh orders that can be claimed.
+    all: ["delivery_empty_queue", "No delivery orders at the moment."],
 };
 
 /**
  * Available-for-dispatch section (couriers only).
  *
- * Available orders are now merged into the main Active Deliveries list, so this
- * section is hidden. Kept for backward compatibility.
+ * New claimable orders are shown in the main Delivery Queue, so this legacy
+ * section remains hidden to avoid duplicate cards.
  */
 function renderAvailable() {
     const section = $("availableSection");
     const list = $("availableList");
     if (!section || !list) return;
-    // Hide the separate section since available orders are now in the main list
+    // Hide the separate section because available orders are in the main queue.
     section.style.display = "none";
     list.innerHTML = "";
 }
@@ -628,7 +608,6 @@ function render() {
     // Independent of the queue below: the available board must still show when
     // the personal queue is empty (that is exactly when it matters most).
     renderAvailable();
-    const isPast = currentFilter === "past";
     // Counts + active state are refreshed on every render so the tab bar can
     // never disagree with the list underneath it.
     renderTabs();
@@ -636,9 +615,7 @@ function render() {
     // under "Delivery Queue" and read as work still to be dispatched.
     const heading = document.querySelector(".section-title h3 span");
     if (heading) {
-        heading.textContent = isPast
-            ? tr("delivery_section_completed", "My Completed Deliveries")
-            : tr("delivery_section_queue", "Delivery Queue");
+        heading.textContent = tr("delivery_section_queue", "Delivery Queue");
     }
     // The queue never loaded, so nothing here can be called empty. Say that
     // instead: "no deliveries" and "we could not ask the server" are different
@@ -674,11 +651,7 @@ function render() {
         let explain = "";
         if (d && (currentFilter === "all" || currentFilter === "ready")) {
             const heldElsewhere = Number(d.kitchenReadyUnassigned) - Number(d.available);
-            if (Number(d.available) === 0 && Number(d.kitchenReadyUnassigned) > 0) {
-                explain = `<p class="empty-state-status">${esc(
-                    `${d.kitchenReadyUnassigned} order(s) are ready at the kitchen but were already claimed by another rider.`
-                )}</p>`;
-            } else if (heldElsewhere > 0) {
+            if (Number(d.available) > 0 && heldElsewhere > 0) {
                 explain = `<p class="empty-state-status">${esc(
                     `${heldElsewhere} more order(s) are in progress on other riders and are not shown here.`
                 )}</p>`;
@@ -741,6 +714,7 @@ function refreshGpsMaps() {
 }
 
 let loadInFlight = false;
+let loadQueued = false;
 // Held at module scope so a session change can cancel the 30s poll.
 let pollTimer = null;
 // Set once the signed-in account stopped matching this dashboard. Every later
@@ -763,9 +737,12 @@ function withStageLock(orderId, fn) {
     const key = String(orderId || "");
     if (inFlightStages.has(key)) return undefined;
     inFlightStages.add(key);
-    return Promise.resolve()
-        .then(fn)
-        .finally(() => inFlightStages.delete(key));
+    try {
+        return Promise.resolve(fn()).finally(() => inFlightStages.delete(key));
+    } catch (error) {
+        inFlightStages.delete(key);
+        throw error;
+    }
 }
 
 /**
@@ -827,8 +804,12 @@ async function loadQueues() {
         abortForSessionChange();
         return;
     }
-    if (loadInFlight) return;
+    if (loadInFlight) {
+        loadQueued = true;
+        return;
+    }
     loadInFlight = true;
+    loadQueued = false;
     const refreshBtn = $("refreshBtn");
     setRefreshLoading(refreshBtn, true);
     try {
@@ -858,10 +839,25 @@ async function loadQueues() {
         // endpoints (and for the delivery-tab verifier that still mocks them).
         let data = null;
         try {
-            data = await api.get("/deliveries/board");
+            data = await api.get("/deliveries/board", { timeout: 30000 });
+            boardFallbackWarning = null;
         } catch (boardErr) {
-            if (!boardErr || boardErr.status !== 404) throw boardErr;
-            data = null;
+            if (boardErr && boardErr.status === 404) {
+                data = null;
+            } else if (!isManager && /timed?\s*out/i.test(String(boardErr && boardErr.message))) {
+                const assignedData = await api.get("/deliveries/mine", { timeout: 30000 });
+                data = {
+                    assigned: assignedData?.orders || [],
+                    available: [],
+                    diagnostics: { assigned: (assignedData?.orders || []).length, available: 0, partial: true },
+                };
+                boardFallbackWarning = tr(
+                    "delivery_board_partial",
+                    "Showing your saved active deliveries. The shared delivery queue is temporarily unavailable."
+                );
+            } else {
+                throw boardErr;
+            }
         }
 
         if (!data || (!Array.isArray(data.assigned) && !Array.isArray(data.available))) {
@@ -887,8 +883,10 @@ async function loadQueues() {
         // from status strings (see isAvailableOrder for why that re-derivation
         // was wrong).
         const boardAssigned = dedupeDeliveries(data.assigned || data.orders || [])
+            .filter(isActiveUndelivered)
             .map((o) => ({ ...o, __boardBucket: "assigned" }));
         const boardAvailable = dedupeDeliveries(data.available || [])
+            .filter(isActiveUndelivered)
             .map((o) => ({ ...o, __boardBucket: "available" }));
 
         // Guards against a server that returns the claimable rows again inside
@@ -913,33 +911,10 @@ async function loadQueues() {
         $("statReady").textContent = counts.ready;
         $("statOut").textContent = counts.out;
         if ($("statArrived")) $("statArrived").textContent = counts.arrived;
-        $("statAssignedMe").textContent = orders.filter(o => isAssignedToMe(o, myUserId)).length;
         // Claimable work is real work waiting on this rider, so it gets its own
-        // tile. Without it the six headline stats summed to less than the number
-        // of cards on screen, which reads as "orders are missing".
+        // tile so dispatchable orders remain visible in the dashboard totals.
         if ($("statAvailable")) $("statAvailable").textContent = availableOrders.length;
-        // Delivered-but-not-completed is real outstanding work for the courier,
-        // so it gets its own count instead of being hidden inside "Assigned".
-        if ($("statAwaitingComplete")) $("statAwaitingComplete").textContent = counts.delivered;
-
-        // Completed deliveries are terminal, so the queue above can never return
-        // them - that is exactly why this page used to look empty. Ask a
-        // completed-scoped endpoint instead. Couriers use their own history
-        // (server-scoped to their id); managers use the cafeteria-wide completed
-        // report. Both return finished work only, and the client keeps just
-        // COMPLETED so the tile can never disagree with the rows it opens.
-        // Wrapped separately: a history failure must not take down the live queue.
-        try {
-            const pastData = isManager
-                ? await api.get("/deliveries?report=completed")
-                : await api.get("/deliveries/my-history?status=completed");
-            pastOrders = dedupeDeliveries(pastData.orders).filter(o => deliveryState(o) === "completed");
-        } catch (e) {
-            pastOrders = [];
-        }
-        // `counts` above was taken before the history request replaced pastOrders, so
-        // read the fresh array rather than the stale snapshot.
-        if ($("statCompleted")) $("statCompleted").textContent = pastOrders.length;
+        void updateCompletedDeliveryCount();
 
         render();
         // Reconcile GPS with my active deliveries.
@@ -955,7 +930,8 @@ async function loadQueues() {
         // Subscribe to server-broadcast GPS for my active orders (server
         // authorizes each join: assigned rider / owner / management only).
         activeIds.forEach((id) => socketClient.joinDeliveryRoom(id));
-        hideError();
+        if (boardFallbackWarning) showError(boardFallbackWarning);
+        else hideError();
     } catch (e) {
         // GET /deliveries/board is gated by the delivery role only, so a 403
         // means this session is no longer (or was never) a delivery account -
@@ -986,7 +962,59 @@ async function loadQueues() {
     } finally {
         setRefreshLoading(refreshBtn, false);
         loadInFlight = false;
+        if (loadQueued && !sessionAborted) {
+            loadQueued = false;
+            void loadQueues();
+        }
     }
+}
+
+function applyQueueSummary(summary) {
+    if (!summary || !summary.orderId) return false;
+    const orderId = String(summary.orderId);
+    const previous = orders.find((order) => String(order.orderId) === orderId) ||
+        availableOrders.find((order) => String(order.orderId) === orderId);
+    const previousState = previous
+        ? deliveryState(previous)
+        : (lastAppliedDeliveryStates.get(orderId) || "");
+    const next = { ...(previous || {}), ...summary };
+    const isClosed = !isActiveUndelivered(next);
+    const nextState = deliveryState(next);
+    if (isClosed) {
+        orders = orders.filter((order) => String(order.orderId) !== orderId);
+        availableOrders = availableOrders.filter((order) => String(order.orderId) !== orderId);
+    }
+
+    if (!isClosed && (isAssignedToMe(next, myUserId) || isManager)) {
+        next.__boardBucket = "assigned";
+        orders = orders.filter((order) => String(order.orderId) !== orderId);
+        orders.push(next);
+    } else if (!isClosed && isAvailableOrder(next)) {
+        next.__boardBucket = "available";
+        availableOrders = availableOrders.filter((order) => String(order.orderId) !== orderId);
+        availableOrders.push(next);
+    }
+
+    if (nextState === "completed" && previousState !== "completed") {
+        completedTransitions += 1;
+        const completed = $("statCompleted");
+        if (completed && /^\d+$/.test(completed.textContent)) {
+            completed.textContent = String(Number(completed.textContent) + 1);
+        }
+    }
+    lastAppliedDeliveryStates.set(orderId, nextState);
+    if (lastAppliedDeliveryStates.size > 300) {
+        lastAppliedDeliveryStates.delete(lastAppliedDeliveryStates.keys().next().value);
+    }
+
+    loadFailed = false;
+    loadErrorStatus = null;
+    lastLoadError = null;
+    hideError();
+    render();
+    gpsTracker.syncActiveDeliveries(myActiveOrderIds());
+    myActiveOrderIds().forEach((id) => socketClient.joinDeliveryRoom(id));
+    return true;
 }
 
 function showError(message) {
@@ -1002,6 +1030,24 @@ function hideError() {
     if (banner) banner.style.display = "none";
 }
 
+async function updateCompletedDeliveryCount() {
+    const stat = $("statCompleted");
+    if (!stat) return;
+    const transitionsAtRequest = completedTransitions;
+    stat.textContent = "…";
+    try {
+        const completedData = isManager
+            ? await api.get("/deliveries?report=completed")
+            : await api.get("/deliveries/my-history?status=completed");
+        const serverCount = dedupeDeliveries(completedData.orders)
+            .filter((order) => deliveryState(order) === "completed").length;
+        stat.textContent = String(serverCount + completedTransitions - transitionsAtRequest);
+    } catch (error) {
+        stat.textContent = "—";
+        console.error("[delivery-board] Could not load completed-delivery count:", error);
+    }
+}
+
 async function acceptAssignment(orderId, accept) {
     const msg = accept
         ? tr("delivery_confirm_accept", "Accept assignment for order #{id}?", { id: orderId })
@@ -1012,38 +1058,26 @@ async function acceptAssignment(orderId, accept) {
             accept,
             reason: accept ? undefined : "Declined from deliveries queue",
         });
-        alert(res.message || tr("delivery_response_saved", "Response saved."));
-        loadQueues();
+        if (!applyQueueSummary(res.order || res.delivery)) loadQueues();
     } catch (e) {
         alert(e.message || tr("delivery_respond_failed", "Failed to respond to assignment."));
     }
 }
 
 async function claimDelivery(orderId) {
-    if (!confirm(tr("delivery_confirm_claim", "Claim and accept order #{id}?", { id: orderId }))) return;
     await withStageLock(orderId, async () => {
         try {
-            // The claim creates the assignment for this rider themselves, and the
-            // server answers with `delivery:assigned` - which socket.js would play
-            // as the new-assignment chime. Claiming is the rider's own deliberate
-            // action, so mute that echo for a few seconds; socket.js checks
-            // this flag (self-expiring, and the event can arrive twice because
-            // the server emits to both the delivery room and the user room).
+            // The claim is the rider's own action, so mute the assignment echo
+            // only while this request is in flight.
             window.__scosMuteClaimSound = String(orderId);
             window.__scosMuteClaimSoundAt = Date.now();
-            window.setTimeout(() => {
-                if (window.__scosMuteClaimSound === String(orderId)) {
-                    window.__scosMuteClaimSound = null;
-                    window.__scosMuteClaimSoundAt = 0;
-                }
-            }, 10000);
             const res = await api.patch(`/deliveries/${encodeURIComponent(orderId)}/claim`, {});
-            alert(res.message || tr("delivery_claimed", "Delivery claimed."));
-            loadQueues();
+            if (!applyQueueSummary(res.order || res.delivery)) loadQueues();
         } catch (e) {
+            alert(e.message || tr("delivery_claim_failed", "Failed to claim this delivery."));
+        } finally {
             window.__scosMuteClaimSound = null;
             window.__scosMuteClaimSoundAt = 0;
-            alert(e.message || tr("delivery_claim_failed", "Failed to claim this delivery."));
         }
     });
 }
@@ -1074,14 +1108,12 @@ async function startGpsForStage(orderId) {
 }
 
 async function pickUpOrder(orderId) {
-    if (!confirm(tr("delivery_confirm_pickup", "Pick up order #{id} from the kitchen?", { id: orderId }))) return;
     await withStageLock(orderId, async () => {
         try {
             const res = await api.patch(`/deliveries/${encodeURIComponent(orderId)}/pickup`, {});
-            alert(res.message || tr("delivery_order_picked_up", "Order picked up."));
-            loadQueues();
+            if (!applyQueueSummary(res.order || res.delivery)) loadQueues();
             // Delivery is now active (PICKED_UP) -> start real GPS tracking.
-            await startGpsForStage(orderId);
+            void startGpsForStage(orderId);
         } catch (e) {
             alert(e.message || tr("delivery_pickup_failed", "Failed to pick up order."));
         }
@@ -1089,14 +1121,12 @@ async function pickUpOrder(orderId) {
 }
 
 async function markOutForDelivery(orderId) {
-    if (!confirm(tr("delivery_confirm_out", "Start delivery for order #{id}?", { id: orderId }))) return;
     await withStageLock(orderId, async () => {
         try {
             const res = await api.patch(`/deliveries/${encodeURIComponent(orderId)}/out-for-delivery`, {});
-            alert(res.message || tr("delivery_delivery_started", "Delivery started."));
-            loadQueues();
+            if (!applyQueueSummary(res.order || res.delivery)) loadQueues();
             // Delivery is OUT_FOR_DELIVERY -> ensure real GPS tracking is running.
-            await startGpsForStage(orderId);
+            void startGpsForStage(orderId);
         } catch (e) {
             alert(e.message || tr("delivery_start_failed", "Failed to start delivery."));
         }
@@ -1104,13 +1134,11 @@ async function markOutForDelivery(orderId) {
 }
 
 async function markArrived(orderId) {
-    if (!confirm(tr("delivery_confirm_arrived", "Confirm order #{id} has arrived at the customer location?", { id: orderId }))) return;
     await withStageLock(orderId, async () => {
         try {
             const res = await api.patch(`/deliveries/${encodeURIComponent(orderId)}/arrived`, {});
-            alert(res.message || tr("delivery_arrived_saved", "Order marked as arrived."));
-            loadQueues();
-            await startGpsForStage(orderId);
+            if (!applyQueueSummary(res.order || res.delivery)) loadQueues();
+            void startGpsForStage(orderId);
         } catch (e) {
             alert(e.message || tr("delivery_arrived_failed", "Failed to mark arrived."));
         }
@@ -1118,11 +1146,8 @@ async function markArrived(orderId) {
 }
 
 /**
- * Marking delivered now requires proof (customer OTP and/or a proof photo).
- * The backend decides whether what was supplied is enough.
- * The handover is NOT the end of the job: the delivery stays active until the
- * courier completes it, and only then does the order become COMPLETED and
- * customer tracking show the final step.
+ * Marking delivered requires proof (customer OTP and/or a proof photo). The
+ * backend validates it, records both final milestones, and returns COMPLETED.
  */
 async function markDelivered(orderId) {
     const order = orders.find((o) => o.orderId === orderId);
@@ -1130,27 +1155,9 @@ async function markDelivered(orderId) {
     // Not stage-locked: openProofModal is cancellable, so the lock would never
     // be released on cancel. It already drops any existing #proof-modal, which
     // is what stops a double tap from stacking two OTP prompts.
-    openProofModal(order, () => {
+    openProofModal(order, (response) => {
         gpsTracker.stop(orderId);
-        loadQueues();
-    });
-}
-
-/**
- * Final step: the handover is already proven, so this only closes the delivery
- * out and finalises the order. The server owns the transition and its ordering;
- * nothing here assumes the request succeeded.
- */
-async function markCompleted(orderId) {
-    if (!confirm(tr("delivery_confirm_complete", "Confirm order #{id} is fully completed?", { id: orderId }))) return;
-    await withStageLock(orderId, async () => {
-        try {
-            const res = await api.patch(`/deliveries/${encodeURIComponent(orderId)}/complete`, {});
-            alert(res.message || tr("delivery_completed", "Delivery completed."));
-            loadQueues();
-        } catch (e) {
-            alert(e.message || tr("delivery_complete_failed", "Failed to complete this delivery."));
-        }
+        if (!applyQueueSummary(response && (response.order || response.delivery))) loadQueues();
     });
 }
 
@@ -1224,19 +1231,34 @@ function bindEvents() {
         if (btn) {
             const orderId = btn.getAttribute("data-order");
             const action = btn.getAttribute("data-action");
-            if (action === "accept") acceptAssignment(orderId, true);
-            else if (action === "decline") acceptAssignment(orderId, false);
-            else if (action === "pickup") pickUpOrder(orderId);
-            else if (action === "out") markOutForDelivery(orderId);
-            else if (action === "arrived") markArrived(orderId);
-            else if (action === "delivered") markDelivered(orderId);
-            else if (action === "complete") markCompleted(orderId);
-            else if (action === "claim") claimDelivery(orderId);
-            else if (action === "assign") assignOrderStaff(orderId);
-            else if (action === "refresh") loadQueues();
+            let task = null;
+            if (action === "accept") task = () => acceptAssignment(orderId, true);
+            else if (action === "decline") task = () => acceptAssignment(orderId, false);
+            else if (action === "pickup") task = () => pickUpOrder(orderId);
+            else if (action === "out") task = () => markOutForDelivery(orderId);
+            else if (action === "arrived") task = () => markArrived(orderId);
+            else if (action === "delivered") task = () => markDelivered(orderId);
+            else if (action === "claim") task = () => claimDelivery(orderId);
+            else if (action === "assign") task = () => assignOrderStaff(orderId);
+            else if (action === "refresh") task = () => loadQueues();
             else if (action === "report") {
                 const order = orders.find((o) => o.orderId === orderId);
                 if (order) openReportIssue(order, () => loadQueues());
+            }
+            if (task && action !== "refresh") {
+                if (btn.disabled) return;
+                const originalHtml = btn.innerHTML;
+                btn.disabled = true;
+                btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' +
+                    esc(tr("delivery_updating", "Updating..."));
+                Promise.resolve(task()).finally(() => {
+                    if (btn.isConnected) {
+                        btn.disabled = false;
+                        btn.innerHTML = originalHtml;
+                    }
+                });
+            } else if (task) {
+                task();
             }
             return;
         }
@@ -1276,19 +1298,16 @@ function bindEvents() {
           // nothing that happened while the socket was down stays invisible.
           loadQueues();
       });
-    // Every lifecycle frame re-reads the queue from the backend (the single
-    // source of truth) instead of patching cards by hand: a refetch plus the
-    // orderId dedupe in loadQueues() is what guarantees a socket event, a poll
-    // tick, a refresh, a manager assignment and a kitchen re-send can never
-    // produce two cards for the same order.
-    ["delivery:assigned", "delivery:assignment", "delivery:accepted", "delivery:declined",
-     "delivery:new", "order:status", "delivery:status", "order:ready-for-delivery",
-     "delivery:picked_up", "delivery:started", "delivery:out_for_delivery",
-     "delivery:arrived", "delivery:delivered", "delivery:completed",
-     "delivery:failed", "delivery:cancelled", "delivery:unassigned", "delivery:retried",
-     "delivery:dispatch"].forEach((event) => {
-        socketClient.on(event, () => loadQueues());
+    // All delivery status transitions emit order:status with the authoritative
+    // serialized order. Patch the affected card instead of refetching the board
+    // for every alias of the same event.
+    socketClient.on("order:status", (summary) => {
+        if (!applyQueueSummary(summary)) loadQueues();
     });
+    ["delivery:dispatch", "delivery:new", "delivery:assignment", "delivery:assigned", "delivery:unassigned", "delivery:retried", "delivery:reassignment_required"]
+        .forEach((event) => socketClient.on(event, (summary) => {
+            if (!applyQueueSummary(summary)) loadQueues();
+        }));
     // Server-confirmed GPS fix for an order on this queue
     // (payload: orderId, deliveryStaffId, latitude, longitude, accuracy,
     //  updatedAt/timestamp, distanceToCustomerKm, nearCustomer).
@@ -1348,7 +1367,6 @@ function bindEvents() {
     pollTimer = setInterval(() => {
         if (sessionAborted) return;     // session replaced: page is leaving
         if (document.hidden) return;    // no point polling a hidden tab
-        if (loadInFlight) return;
         loadQueues();
     }, POLL_INTERVAL_MS);
 

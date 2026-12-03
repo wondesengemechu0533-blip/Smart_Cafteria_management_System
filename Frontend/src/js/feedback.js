@@ -15,6 +15,7 @@ function __registerLangChange(fn) {
 
 import { getCurrentUser } from './auth.js';
 import api from './api.js';
+import { socketClient } from './socket.js';
 
 function showToast(message, type = "success") {
     if (window.AdminToast && typeof window.AdminToast.show === "function") {
@@ -139,7 +140,10 @@ export function getUserFeedback(userId) {
  */
 export async function getMyFeedback() {
     const data = await api.get("/feedback/my");
-    return Array.isArray(data.feedback) ? data.feedback : [];
+    if (!Array.isArray(data.feedback)) {
+        throw new Error("The server returned an invalid feedback list.");
+    }
+    return data.feedback;
 }
 
 /**
@@ -158,7 +162,7 @@ export function getFeedbackByOrder(orderId) {
  * @param {string} comment - Feedback comment
  * @returns {Promise<Object>} Submitted feedback or error
  */
-export async function submitFeedback(orderId, rating, comment = '') {
+export async function submitFeedback(orderId, rating, comment = '', submissionKey = '') {
     try {
         const user = getCurrentUser();
         if (!user) {
@@ -191,11 +195,13 @@ export async function submitFeedback(orderId, rating, comment = '') {
             comment: text,
             category: category,
             dishName: dishName,
+            submissionKey,
         };
 
         const result = await api.post("/feedback", payload);
-
-        showToast(ft("feedback_thanks", getLang() === "am" ? "ስለ አስተያየትዎ እናመሰግናለን!" : "Thank you for your feedback!"), 'success');
+        if (!result || result.success !== true || !result.feedback) {
+            throw new Error(result?.error || "The server did not confirm that feedback was saved.");
+        }
 
         return { success: true, feedback: result.feedback || result };
 
@@ -363,6 +369,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const pastList = document.getElementById("past-feedback-list");
 
     let selectedRating = 0;
+    let feedbackLoadSequence = 0;
+    let cachedFeedbackItems = null;
+    let submissionKey = null;
+    let submitting = false;
 
     function showAlert(message, type = "error") {
         if (!alertBox) return;
@@ -384,22 +394,8 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    async function renderPastFeedback() {
-        if (!pastList) return;
+    function renderFeedbackItems(items) {
         const isAm = getLang() === "am";
-        let items;
-        try {
-            items = (await getMyFeedback()).slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-        } catch (error) {
-            pastList.innerHTML = `
-                <div class="feedback-load-error" role="alert" style="color:#b91c1c; text-align:center; padding:16px 0;">
-                    <p>${escapeHtml(error.message || (isAm ? "ግምገማዎችን መጫን አልተቻለም።" : "Couldn't load your feedback."))}</p>
-                    <button type="button" id="retry-feedback-load" class="btn btn-secondary">${isAm ? "እንደገና ሞክር" : "Retry"}</button>
-                </div>`;
-            pastList.querySelector("#retry-feedback-load")?.addEventListener("click", renderPastFeedback);
-            return;
-        }
-
         if (items.length === 0) {
             pastList.innerHTML = `<p style="color:#6b7280; text-align:center; padding:16px 0;">${isAm ? "እስካሁን ምንም ግምገማ የለም። ከላይ የመጀመሪያ ግምገማዎን ያጋሩ።" : "No reviews yet. Share your first review above."}</p>`;
             return;
@@ -422,15 +418,69 @@ document.addEventListener("DOMContentLoaded", () => {
                        ${f.repliedAt ? `<div style="margin-top:6px; font-size:11px; color:#6b7280;">${new Date(f.repliedAt).toLocaleString()}</div>` : ""}
                    </div>`
                 : "";
+            const status = String(f.status || "PENDING").toUpperCase();
+            const statusLabel = {
+                PENDING: isAm ? "በመጠባበቅ ላይ" : "Pending",
+                REVIEWED: isAm ? "ተገምግሟል" : "Reviewed",
+                RESOLVED: isAm ? "ተፈትቷል" : "Resolved",
+                ARCHIVED: isAm ? "ተዘግቷል" : "Archived",
+            }[status] || status;
             return `
                 <div class="review-card" style="background:#fff; border:1px solid #e5e7eb; border-radius:8px; padding:14px; margin-bottom:12px;">
                     <div style="margin-bottom:6px;">${starIcons}</div>
                     <p style="margin:0 0 6px; color:#1f2937; font-size:14px; line-height:1.5;">${escapeHtml(f.comment || "")}</p>
-                    <span style="color:#6b7280; font-size:12px;">${new Date(f.createdAt).toLocaleDateString()}</span>
+                    <span style="color:#6b7280; font-size:12px;">${new Date(f.createdAt).toLocaleDateString()} · ${escapeHtml(statusLabel)}</span>
                     ${replyHtml}
                 </div>
             `;
         }).join("");
+    }
+
+    async function renderPastFeedback() {
+        if (!pastList) return;
+        const requestSequence = ++feedbackLoadSequence;
+        const isAm = getLang() === "am";
+        try {
+            const loadedItems = await getMyFeedback();
+            if (requestSequence !== feedbackLoadSequence) return;
+            cachedFeedbackItems = loadedItems
+                .slice()
+                .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+            renderFeedbackItems(cachedFeedbackItems);
+        } catch (error) {
+            if (requestSequence !== feedbackLoadSequence) return;
+            pastList.innerHTML = `
+                <div class="feedback-load-error" role="alert" style="color:#b91c1c; text-align:center; padding:16px 0;">
+                    <p>${escapeHtml(error.message || (isAm ? "ግምገማዎችን መጫን አልተቻለም።" : "Couldn't load your feedback."))}</p>
+                    <button type="button" id="retry-feedback-load" class="btn btn-secondary">${isAm ? "እንደገና ሞክር" : "Retry"}</button>
+                </div>`;
+            pastList.querySelector("#retry-feedback-load")?.addEventListener("click", renderPastFeedback);
+        }
+    }
+
+    function applyRealtimeFeedbackUpdate(update) {
+        if (!update || !update.id) return;
+        if (!Array.isArray(cachedFeedbackItems)) {
+            renderPastFeedback();
+            return;
+        }
+
+        const index = cachedFeedbackItems.findIndex(
+            (item) => String(item.id || item._id) === String(update.id)
+        );
+        if (index === -1) {
+            renderPastFeedback();
+            return;
+        }
+
+        cachedFeedbackItems[index] = {
+            ...cachedFeedbackItems[index],
+            ...(typeof update.reply === "string" ? { reply: update.reply } : {}),
+            ...(update.repliedAt ? { repliedAt: update.repliedAt } : {}),
+            ...(update.status ? { status: update.status } : {}),
+        };
+        feedbackLoadSequence += 1;
+        renderFeedbackItems(cachedFeedbackItems);
     }
 
     starBtns.forEach((btn) => {
@@ -447,8 +497,13 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
 
+    form.addEventListener("input", () => {
+        if (!submitting) submissionKey = null;
+    });
+
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (submitting) return;
         const comments = document.getElementById("feedback-comments")?.value || "";
         const category = document.getElementById("feedback-category")?.value || "Other";
         const dish = document.getElementById("dish-reviewed")?.value || "";
@@ -462,17 +517,37 @@ document.addEventListener("DOMContentLoaded", () => {
         const orderId = urlParams.get("orderId") || "";
 
         const combinedComment = [category, dish ? `(${dish})` : "", comments.trim()].filter(Boolean).join(" - ");
-        const result = await submitFeedback(orderId, selectedRating, combinedComment);
+        const submitButton = form.querySelector('button[type="submit"]');
+        const originalButtonHtml = submitButton?.innerHTML;
+        submitting = true;
+        if (!submissionKey) {
+            submissionKey = globalThis.crypto?.randomUUID
+                ? globalThis.crypto.randomUUID()
+                : `feedback-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        }
+        if (submitButton) {
+            submitButton.disabled = true;
+            submitButton.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${escapeHtml(ft("feedback_submitting", "Submitting..."))}`;
+        }
+        try {
+            const result = await submitFeedback(orderId, selectedRating, combinedComment, submissionKey);
+            if (!result.success) throw new Error(result.error || "Failed to submit feedback.");
 
-        if (result.success) {
             showAlert(ft("feedback_thanks", getLang() === "am" ? "ስለ አስተያየትዎ እናመሰግናለን!" : "Thank you for your feedback!"), "success");
             form.reset();
             selectedRating = 0;
+            submissionKey = null;
             updateStars(0);
             if (ratingText) ratingText.textContent = ft("feedback_select_rating", getLang() === "am" ? "ደረጃ ይምረጡ" : "Select a rating");
-            renderPastFeedback();
-        } else {
-            showAlert(result.error || ft("feedback_submit_failed", getLang() === "am" ? "አስተያየት ማስገባት አልተሳካም" : "Failed to submit feedback"), "error");
+            await renderPastFeedback();
+        } catch (error) {
+            showAlert(error.message || ft("feedback_submit_failed", getLang() === "am" ? "አስተያየት ማስገባት አልተሳካም" : "Failed to submit feedback"), "error");
+        } finally {
+            submitting = false;
+            if (submitButton) {
+                submitButton.disabled = false;
+                submitButton.innerHTML = originalButtonHtml;
+            }
         }
     });
 
@@ -482,45 +557,18 @@ document.addEventListener("DOMContentLoaded", () => {
         try { renderPastFeedback(); } catch (e) {}
     });
 
-    // Real-time: when admin replies, the server emits BOTH a `feedback:reply`
-    // frame and a `notification:new` (title contains "feedback"). Listening to
-    // the dedicated event is what makes the reply appear on an open page
-    // without a reload; the notification path is kept as a fallback.
+    // Notifications are useful for a toast, but the feedback event carries
+    // the reply itself so the customer list can update without a fetch.
     window.addEventListener("customer:notification", (e) => {
         const n = e.detail;
         if (n && n.title && n.title.toLowerCase().includes("feedback")) {
-            renderPastFeedback();
             showToast(n.message, "info");
         }
     });
-    window.addEventListener("notification:refresh", renderPastFeedback);
 
-    function bindReplySocket() {
-        var sc = window.ScosSocketBridge || window.socketClient || null;
-        if (!sc || typeof sc.on !== "function" || sc.__feedbackReplyBound) return;
-        sc.__feedbackReplyBound = true;
-        sc.on("feedback:reply", function () {
-            renderPastFeedback();
-        });
-    }
-    bindReplySocket();
-    if (!window.ScosSocketBridge) window.addEventListener("scos:socket-bridge-ready", bindReplySocket);
-
-    // Also listen directly to socket if customer-realtime not loaded
-    if (typeof io !== "undefined") {
-        try {
-            const token = localStorage.getItem("auth_token");
-            if (token) {
-                const s = io(window.__API_BASE, { auth: { token }, transports: ["websocket", "polling"] });
-                s.on("notification:new", (n) => {
-                    if (n && n.title && n.title.toLowerCase().includes("feedback")) {
-                        renderPastFeedback();
-                    }
-                });
-                s.on("feedback:reply", () => {
-                    renderPastFeedback();
-                });
-            }
-        } catch {}
-    }
+    socketClient.on("feedback:reply", applyRealtimeFeedbackUpdate);
+    socketClient.on("feedback:status", applyRealtimeFeedbackUpdate);
+    socketClient.on("connect", renderPastFeedback);
+    const socketToken = localStorage.getItem("auth_token");
+    if (socketToken) socketClient.connect(socketToken);
 });

@@ -140,7 +140,6 @@ const CAFETERIA_MANAGED_KEYS = [
   'delivery_speed_kmh',
   'delivery_prep_time_minutes',
   'delivery_eta_buffer_minutes',
-  'delivery_max_active_per_staff',
   'delivery_allow_customer_cancel',
 ];
 

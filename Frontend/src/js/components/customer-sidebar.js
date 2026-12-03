@@ -29,6 +29,7 @@ function csTr(key, fallback) {
     { href: "menu.html", icon: "fa-solid fa-utensils", label: csTr('nav_menu', 'Menu'), current: "menu.html" },
     { href: "order-tracking.html", icon: "fa-solid fa-location-crosshairs", label: csTr('nav_track_order', 'Track Order'), current: "order-tracking.html" },
     { href: "order-history.html", icon: "fa-solid fa-clock-rotate-left", label: csTr('nav_order_history', 'Order History'), current: "order-history.html" },
+    { href: "notifications.html", icon: "fa-solid fa-bell", label: csTr('nav_notifications', 'Notifications'), current: "notifications.html" },
     { href: "cart.html", icon: "fa-solid fa-cart-shopping", label: csTr('nav_cart', 'My Cart'), current: "cart.html" },
     { href: "profile.html", icon: "fa-solid fa-user-gear", label: csTr('nav_account_settings', 'Account Settings'), current: "profile.html" },
     { href: "feedback.html", icon: "fa-solid fa-comment-dots", label: csTr('nav_feedback', 'Feedback & Reviews'), current: "feedback.html" }

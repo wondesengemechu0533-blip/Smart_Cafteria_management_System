@@ -41,14 +41,6 @@ class SocketClient {
 
         this.socket.on('connect', () => {
             console.log('Socket connected:', this.socket.id);
-            // Join kitchen room for kitchen staff
-            if (this.isKitchenStaff()) {
-                this.socket.emit('join:kitchen');
-            }
-            // Join delivery room for delivery staff
-            if (this.isDeliveryStaff()) {
-                this.socket.emit('join:delivery');
-            }
             // Re-apply any order-room joins that were requested before connect.
             this.pendingJoins.forEach((roomId) => {
                 this.socket.emit('order:join', roomId);
@@ -241,8 +233,7 @@ class SocketClient {
             this.emit('delivery:issue', payload);
         });
 
-        // Roster / availability changes drive the assignment picker and the
-        // "assigned to me" tile.
+        // Roster / availability changes drive the assignment picker.
         this.socket.on('delivery:staff', (payload) => {
             this.emit('delivery:staff', payload);
         });
@@ -294,6 +285,17 @@ class SocketClient {
             try {
                 window.dispatchEvent(new CustomEvent('notification:refresh', { detail: notification }));
             } catch (e) { /* non-browser context */ }
+        });
+
+        // Customer feedback pages listen through this shared bridge so staff
+        // replies and status changes repaint without opening a second socket.
+        ['feedback:reply', 'feedback:status'].forEach((eventName) => {
+            this.socket.on(eventName, (feedback) => {
+                this.emit(eventName, feedback);
+            });
+        });
+        this.socket.on('feedback:new', (feedback) => {
+            this.emit('feedback:new', feedback);
         });
 
         // Kitchen stock issue alerts — bridged so any page listening for

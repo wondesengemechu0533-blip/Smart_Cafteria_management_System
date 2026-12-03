@@ -15,6 +15,7 @@ const pastShiftsBody = document.getElementById('pastShiftsBody');
 let allShifts = [];
 let currentShift = null;
 let pollInterval = null;
+let statusRefreshInterval = null;
 
 function showToast(msg, type = 'success') {
     toastEl.textContent = msg;
@@ -24,12 +25,23 @@ function showToast(msg, type = 'success') {
 
 function fmtTime(dateStr) {
     if (!dateStr) return '--';
-    return new Date(dateStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return new Date(dateStr).toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+        timeZone: 'Africa/Addis_Ababa',
+    });
 }
 
 function fmtDate(dateStr) {
     if (!dateStr) return '--';
-    return new Date(dateStr).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+    const value = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? `${dateStr}T00:00:00+03:00` : dateStr;
+    return new Date(value).toLocaleDateString([], {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'Africa/Addis_Ababa',
+    });
 }
 
 function duration(clockIn, clockOut) {
@@ -44,7 +56,16 @@ function duration(clockIn, clockOut) {
 
 function statusBadge(status) {
     const cls = status === 'clocked_in' ? 'clocked-in' : status;
-    return `<span class="status-badge ${cls}">${(typeof window.translateStatus==='function'?window.translateStatus(status):(status||'').replace(/_/g,' '))}</span>`;
+    const label = ({ scheduled: 'SCHEDULED', live: 'LIVE', completed: 'COMPLETED' })[status]
+        || (typeof window.translateStatus === 'function' ? window.translateStatus(status) : (status || '').replace(/_/g, ' '));
+    return `<span class="status-badge ${cls}">${label}</span>`;
+}
+
+function getShiftDisplayStatus(shift, now = Date.now()) {
+    const start = new Date(shift.startTime).getTime();
+    const end = new Date(shift.endTime).getTime();
+    if (Number.isFinite(start) && Number.isFinite(end) && now >= start && now < end) return 'live';
+    return shift.operationalStatus || shift.status;
 }
 
 function updateStats() {
@@ -69,18 +90,6 @@ function shiftTypeLabel(t) {
     return t || '--';
 }
 
-/** Is `s` the shift happening at this moment? */
-function isLiveNow(s) {
-    // Completed / cancelled shifts are never "live", even inside their window.
-    if (s.status === 'completed' || s.status === 'cancelled') return false;
-    const now = Date.now();
-    const start = new Date(s.startTime).getTime();
-    if (!Number.isFinite(start) || start > now) return false;
-    if (!s.endTime) return true;
-    const end = new Date(s.endTime).getTime();
-    return !Number.isFinite(end) || end > now;
-}
-
 /**
  * Every shift this cook has on ONE day, morning -> evening.
  *
@@ -94,10 +103,14 @@ let dayShiftsDay = null;
 /** Local-time YYYY-MM-DD key for a Date (or date string). */
 function localDateKey(d) {
     const date = d instanceof Date ? d : new Date(d);
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Addis_Ababa',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.filter((part) => part.type !== 'literal').map((part) => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
 }
 
 // The server resolves `dayShifts` against the day of whichever shift the
@@ -131,28 +144,28 @@ function renderCurrentShift() {
     currentShiftBody.innerHTML = `
         <div class="shift-details">
             ${rows.map((s) => {
-                const live = s.status === 'active' || (s.status === 'scheduled' && isLiveNow(s));
                 // The card renders the whole day, so the action belongs to each
                 // shift - and the backend only accepts clock-in from `scheduled`
                 // and clock-out from `active`, so anything else would 400.
                 // (A completed shift keeps its old clockInTime forever; only
                 // status may decide, otherwise every past shift shows Clock Out.)
+                const operationalStatus = s.operationalStatus || s.status;
                 const action = !canClock() ? ''
-                    : s.status === 'active'
+                    : operationalStatus === 'active'
                     ? `<button class="btn btn-danger" onclick="window.clockOut('${s._id}')"><i class="fa-solid fa-right-from-bracket"></i> ${tr('clock_out', 'Clock Out')}</button>`
-                    : s.status === 'scheduled'
+                    : operationalStatus === 'scheduled'
                         ? `<button class="btn btn-primary" onclick="window.clockIn('${s._id}')"><i class="fa-solid fa-right-to-bracket"></i> ${tr('clock_in', 'Clock In')}</button>`
                         : '';
                 return `
-                <div class="shift-detail-item" style="${live ? 'border-left:3px solid #f97316;padding-left:10px;' : ''}">
+                <div class="shift-detail-item">
                     <div class="shift-detail-label">
-                        ${shiftTypeLabel(s.shiftType)}${live ? ' <span class="status-badge active">LIVE</span>' : ''}
+                        ${shiftTypeLabel(s.shiftType)}
                     </div>
                     <div class="shift-detail-value">
                         ${fmtTime(s.startTime)} &ndash; ${fmtTime(s.endTime)}
                     </div>
                     <div class="shift-detail-label" style="margin-top:4px;">${tr('status', 'Status')}</div>
-                    <div class="shift-detail-value">${statusBadge(s.status)}</div>
+                    <div class="shift-detail-value">${statusBadge(getShiftDisplayStatus(s))}</div>
                     ${s.clockInTime ? `<div class="shift-detail-label" style="margin-top:4px;">Clocked In</div><div class="shift-detail-value">${fmtTime(s.clockInTime)}</div>` : ''}
                     ${s.clockOutTime ? `<div class="shift-detail-label" style="margin-top:4px;">Clocked Out</div><div class="shift-detail-value">${fmtTime(s.clockOutTime)}</div>` : ''}
                     ${action ? `<div class="shift-actions">${action}</div>` : ''}
@@ -171,9 +184,8 @@ function canClock() {
 }
 
 function startOfToday() {
-    const d = new Date();
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
+    const date = localDateKey(new Date()).split('-').map(Number);
+    return Date.UTC(date[0], date[1] - 1, date[2], -3);
 }
 
 function shiftStart(s) {
@@ -254,6 +266,10 @@ function stopPolling() {
     if (pollInterval) {
         clearInterval(pollInterval);
         pollInterval = null;
+    }
+    if (statusRefreshInterval) {
+        clearInterval(statusRefreshInterval);
+        statusRefreshInterval = null;
     }
 }
 
@@ -342,3 +358,4 @@ async function refresh() {
 
 refresh();
 pollInterval = setInterval(refresh, 60000);
+statusRefreshInterval = setInterval(renderCurrentShift, 30000);

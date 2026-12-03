@@ -38,6 +38,7 @@ const DELIVERY_STATUS = {
   ARRIVED: 'ARRIVED',
   DELIVERED: 'DELIVERED',
   COMPLETED: 'COMPLETED',
+  REASSIGNMENT_REQUIRED: 'REASSIGNMENT_REQUIRED',
   FAILED: 'FAILED',
   CANCELLED: 'CANCELLED',
 };
@@ -47,11 +48,8 @@ const DELIVERY_STATUS = {
  * change state (a completed/failed/cancelled delivery is final - the customer
  * or a manager places a NEW order instead).
  *
- * DELIVERED -> COMPLETED is the courier's close-out: the handover is already
- * proven at DELIVERED, so the only thing left is confirming the delivery is
- * finished. It exists as its own state (rather than collapsing the two) so the
- * active list keeps showing the delivery until it is genuinely finished, and so
- * the customer timeline can distinguish "handed over" from "completed".
+ * DELIVERED is retained as an audit milestone, then proof of handover
+ * immediately closes the delivery as COMPLETED.
  */
 const DELIVERY_TRANSITIONS = {
   REQUESTED: ['ASSIGNED', 'CANCELLED', 'FAILED'],
@@ -62,6 +60,7 @@ const DELIVERY_TRANSITIONS = {
   ARRIVED: ['DELIVERED', 'FAILED', 'CANCELLED'],
   DELIVERED: ['COMPLETED', 'FAILED'],
   COMPLETED: [],
+  REASSIGNMENT_REQUIRED: ['ASSIGNED', 'ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED'],
   FAILED: ['ASSIGNED', 'CANCELLED'],
   CANCELLED: [],
 };
@@ -70,7 +69,7 @@ const TERMINAL_STATUSES = ['COMPLETED', 'FAILED', 'CANCELLED'];
 /** States where the courier is physically moving the food: GPS is allowed. */
 const GPS_ALLOWED_STATUSES = ['PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED'];
 /** States a manager can still hand a courier (assignment / reassignment). */
-const ASSIGNABLE_STATUSES = ['REQUESTED', 'ASSIGNED', 'ACCEPTED', 'PICKED_UP'];
+const ASSIGNABLE_STATUSES = ['REQUESTED', 'ASSIGNED', 'ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED', 'REASSIGNMENT_REQUIRED'];
 
 /**
  * Delivery status <-> legacy Order status mapping.
@@ -87,6 +86,9 @@ const STATUS_TO_ORDER = {
   [DELIVERY_STATUS.ARRIVED]: { orderStatus: 'ARRIVED', status: 'arrived' },
   [DELIVERY_STATUS.DELIVERED]: { orderStatus: 'DELIVERED', status: 'delivered' },
   [DELIVERY_STATUS.COMPLETED]: { orderStatus: 'COMPLETED', status: 'Completed' },
+  [DELIVERY_STATUS.REASSIGNMENT_REQUIRED]: {
+    deliveryAcceptanceStatus: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+  },
   [DELIVERY_STATUS.FAILED]: { orderStatus: 'FAILED', status: 'failed' },
   [DELIVERY_STATUS.CANCELLED]: { orderStatus: 'CANCELLED', status: 'cancelled' },
 };
@@ -129,6 +131,10 @@ function kitchenStageAlreadyDone(order) {
 
 /** Reverse map: derive the delivery status from an existing Order document. */
 function deliveryStatusFromOrder(order) {
+  if (order?.deliveryAcceptanceStatus === DELIVERY_STATUS.REASSIGNMENT_REQUIRED) {
+    return DELIVERY_STATUS.REASSIGNMENT_REQUIRED;
+  }
+
   const orderStatus = String(order?.orderStatus || '').toUpperCase();
   const status = String(order?.status || '').toLowerCase();
 
@@ -245,6 +251,7 @@ const HUMAN_LABELS = {
   ARRIVED: 'Arrived',
   DELIVERED: 'Delivered',
   COMPLETED: 'Completed',
+  REASSIGNMENT_REQUIRED: 'Finding Another Delivery Staff Member',
   FAILED: 'Failed Delivery',
   CANCELLED: 'Cancelled',
 };
@@ -638,6 +645,155 @@ async function resolveOrderDocument(orderRef) {
 }
 
 /**
+ * Remove a courier who cannot continue without ending the customer order.
+ * The delivery state and embedded audit rows are written with a compare-and-set;
+ * the Order is then updated conditionally and the delivery write is rolled back
+ * if the order could not be updated.
+ */
+async function requireDeliveryReassignment({
+  delivery,
+  order,
+  actor = null,
+  reason,
+  failureReason = null,
+  failureNote = null,
+}) {
+  if (!delivery || !order) throw httpError('Delivery and order are required.', 400);
+
+  const from = normalizeStatus(delivery.status);
+  if (from === DELIVERY_STATUS.REASSIGNMENT_REQUIRED) {
+    return { changed: false, delivery, order, previousDeliveryPerson: null, from };
+  }
+  if ([DELIVERY_STATUS.COMPLETED, DELIVERY_STATUS.CANCELLED].includes(from)) {
+    throw httpError(`This delivery is already ${humanize(from).toLowerCase()} and cannot be reassigned.`, 409);
+  }
+
+  const previousDeliveryPerson = delivery.deliveryPerson || null;
+  const orderStaffId = order.deliveryStaffAssigned
+    ? String(order.deliveryStaffAssigned._id || order.deliveryStaffAssigned)
+    : '';
+  const previousStaffId = previousDeliveryPerson
+    ? String(previousDeliveryPerson._id || previousDeliveryPerson)
+    : orderStaffId;
+  const now = new Date();
+  const resumeStatus = from === DELIVERY_STATUS.FAILED
+    ? delivery.outForDeliveryAt
+      ? DELIVERY_STATUS.OUT_FOR_DELIVERY
+      : delivery.pickedUpAt
+        ? DELIVERY_STATUS.PICKED_UP
+        : DELIVERY_STATUS.ASSIGNED
+    : from;
+  const auditReason = String(reason || 'Delivery staff cannot complete this delivery').trim().slice(0, 300);
+  const historyEntry = {
+    status: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+    at: now,
+    by: actor?.id || null,
+    note: auditReason,
+  };
+  const assignmentEntry = {
+    previousDeliveryPerson: previousDeliveryPerson || null,
+    deliveryPerson: null,
+    changedBy: actor?.id || null,
+    reason: auditReason,
+    changedAt: now,
+  };
+
+  const updatedDelivery = await Delivery.findOneAndUpdate(
+    {
+      _id: delivery._id,
+      status: delivery.status,
+      deliveryPerson: previousDeliveryPerson,
+    },
+    {
+      $set: {
+        status: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+        acceptanceStatus: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+        deliveryPerson: null,
+        assignedAt: null,
+        assignedBy: null,
+        reassignmentFromStatus: resumeStatus,
+        failureReason: failureReason || delivery.failureReason || null,
+        failureNote: failureNote == null ? (delivery.failureNote || null) : String(failureNote).slice(0, 300),
+        failedAt: failureReason ? now : delivery.failedAt || null,
+      },
+      $push: {
+        statusHistory: historyEntry,
+        assignmentHistory: assignmentEntry,
+      },
+    },
+    { returnDocument: 'after', runValidators: true }
+  );
+  if (!updatedDelivery) {
+    throw httpError('This delivery changed while reassignment was being requested. Refresh and try again.', 409);
+  }
+
+  const orderUpdate = {
+    deliveryStaffAssigned: null,
+    deliveryAcceptanceStatus: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+    deliveryAssignedAt: null,
+    deliveryAcceptedAt: null,
+    deliveryAcceptedBy: null,
+    deliveryFailureReason: failureReason || order.deliveryFailureReason || null,
+  };
+  if (from === DELIVERY_STATUS.FAILED &&
+      (String(order.orderStatus || '').toUpperCase() === 'FAILED' ||
+       String(order.status || '').toLowerCase() === 'failed')) {
+    const restoredOrderStatus = resumeStatus === DELIVERY_STATUS.OUT_FOR_DELIVERY
+      ? STATUS_TO_ORDER[DELIVERY_STATUS.OUT_FOR_DELIVERY]
+      : resumeStatus === DELIVERY_STATUS.PICKED_UP
+        ? STATUS_TO_ORDER[DELIVERY_STATUS.PICKED_UP]
+        : { orderStatus: 'READY_FOR_DELIVERY', status: 'ready_for_delivery' };
+    orderUpdate.orderStatus = restoredOrderStatus.orderStatus;
+    orderUpdate.status = restoredOrderStatus.status;
+  }
+  const orderFilter = { _id: order._id, deliveryStaffAssigned: orderStaffId || null };
+  const updatedOrder = await Order.findOneAndUpdate(
+    orderFilter,
+    { $set: orderUpdate },
+    { returnDocument: 'after', runValidators: true }
+  );
+
+  if (!updatedOrder) {
+    const rollback = await Delivery.updateOne(
+      {
+        _id: updatedDelivery._id,
+        status: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+        statusHistory: { $elemMatch: { status: DELIVERY_STATUS.REASSIGNMENT_REQUIRED, at: now } },
+      },
+      {
+        $set: {
+          status: delivery.status,
+          acceptanceStatus: delivery.acceptanceStatus,
+          deliveryPerson: previousDeliveryPerson,
+          assignedAt: delivery.assignedAt,
+          assignedBy: delivery.assignedBy,
+          reassignmentFromStatus: delivery.reassignmentFromStatus || null,
+          failureReason: delivery.failureReason || null,
+          failureNote: delivery.failureNote || null,
+          failedAt: delivery.failedAt || null,
+        },
+        $pull: {
+          statusHistory: { status: DELIVERY_STATUS.REASSIGNMENT_REQUIRED, at: now },
+          assignmentHistory: { changedAt: now },
+        },
+      }
+    );
+    if (rollback.modifiedCount !== 1) {
+      console.error(`Could not roll back delivery ${delivery._id} after its order changed during reassignment`);
+    }
+    throw httpError('The order assignment changed while reassignment was being requested. Refresh and try again.', 409);
+  }
+
+  return {
+    changed: true,
+    delivery: updatedDelivery,
+    order: updatedOrder,
+    previousDeliveryPerson: previousStaffId || null,
+    from,
+  };
+}
+
+/**
  * Apply a delivery status change to BOTH the Delivery record and the Order.
  *
  * This is the only place allowed to move a delivery forward. It enforces the
@@ -647,9 +803,9 @@ async function resolveOrderDocument(orderRef) {
  *
  * @param {object}  options
  * @param {object}  options.delivery   Delivery document. `delivery.order` may be
- *                                     a bare ObjectId ref - the Order document
- *                                     is resolved internally (see
- *                                     resolveOrderDocument).
+ *                                     a bare ObjectId ref.
+ * @param {object}  [options.order]    Already-loaded Order document to avoid a
+ *                                     second lookup; otherwise the ref is resolved.
  * @param {string}  options.status     Target delivery status
  * @param {object}  options.actor      req.user (JWT identity)
  * @param {string}  [options.reason]   Audit reason
@@ -660,33 +816,40 @@ async function resolveOrderDocument(orderRef) {
  */
 async function applyDeliveryStatus({
   delivery,
+  order: providedOrder = null,
   status,
   actor = null,
   reason = '',
   failureReason = null,
   failureNote = null,
   allowTerminal = false,
+  completeAfterDelivery = false,
 }) {
-  const target = normalizeStatus(status);
-  if (!DELIVERY_STATUSES_FOR_TRANSITIONS.includes(target)) {
+  const requestedTarget = normalizeStatus(status);
+  if (!DELIVERY_STATUSES_FOR_TRANSITIONS.includes(requestedTarget)) {
     throw httpError(`Unknown delivery status "${status}".`, 400);
   }
 
   const from = normalizeStatus(delivery.status);
-  if (from === target) {
-    throw httpError(`This delivery is already ${humanize(target).toLowerCase()}.`, 409);
+  if (from === requestedTarget) {
+    throw httpError(`This delivery is already ${humanize(requestedTarget).toLowerCase()}.`, 409);
   }
   if (!allowTerminal && isTerminal(from)) {
     throw httpError(`This delivery is already ${humanize(from).toLowerCase()} and can no longer be changed.`, 409);
   }
-  if (!allowTerminal && !canTransition(from, target)) {
+  if (!allowTerminal && !canTransition(from, requestedTarget)) {
     const isManager = actor && ['admin', 'system_admin', 'cafeteria_admin', 'manager'].includes(String(actor.role).toLowerCase());
-    assertTransition(from, target, { isManager });
+    assertTransition(from, requestedTarget, { isManager });
   }
-  if (allowTerminal && from !== target && !canTransition(from, target)) {
-    assertTransition(from, target, { isManager: true });
+  if (allowTerminal && from !== requestedTarget && !canTransition(from, requestedTarget)) {
+    assertTransition(from, requestedTarget, { isManager: true });
   }
 
+  const autoCompleting = completeAfterDelivery && requestedTarget === DELIVERY_STATUS.DELIVERED;
+  const target = autoCompleting ? DELIVERY_STATUS.COMPLETED : requestedTarget;
+  const transitionStatuses = autoCompleting
+    ? [DELIVERY_STATUS.DELIVERED, DELIVERY_STATUS.COMPLETED]
+    : [target];
   const now = new Date();
   // `delivery.order` is a ref, so it is an unpopulated ObjectId unless the
   // caller explicitly populated it. This function mutates and saves the Order
@@ -694,41 +857,79 @@ async function applyDeliveryStatus({
   // real document. Resolve it here rather than trusting every call site to
   // remember to populate - an unpopulated ref makes `order.save()` throw
   // "order.save is not a function" and the whole transition is lost.
-  const order = await resolveOrderDocument(delivery.order);
+  const order = await resolveOrderDocument(providedOrder || delivery.order);
 
-  delivery.status = target;
-  delivery.statusHistory.push({
-    status: target,
+  const historyEntries = transitionStatuses.map((transitionStatus) => ({
+    status: transitionStatus,
     at: now,
     by: actor?.id || null,
     note: reason || '',
-  });
+  }));
+  const deliveryUpdate = {
+    $set: { status: target },
+    $push: { statusHistory: { $each: historyEntries } },
+  };
 
   // Timestamps: first time each state is reached wins, so a retry never
   // rewrites the original "picked up at" moment.
   const stampOnce = (field) => {
-    if (!delivery[field]) delivery[field] = now;
+    deliveryUpdate.$set[field] = delivery[field] || now;
   };
   if (target === DELIVERY_STATUS.ASSIGNED) {
-    delivery.assignedAt = delivery.assignedAt || now;
-    delivery.acceptanceStatus = 'PENDING_ACCEPTANCE';
+    deliveryUpdate.$set.acceptanceStatus = 'PENDING_ACCEPTANCE';
+    stampOnce('assignedAt');
   }
   if (target === DELIVERY_STATUS.ACCEPTED) {
     stampOnce('acceptedAt');
-    delivery.acceptanceStatus = 'ACCEPTED';
-    delivery.declineReason = null;
+    deliveryUpdate.$set.acceptanceStatus = 'ACCEPTED';
+    deliveryUpdate.$set.declineReason = null;
   }
   if (target === DELIVERY_STATUS.PICKED_UP) stampOnce('pickedUpAt');
   if (target === DELIVERY_STATUS.OUT_FOR_DELIVERY) stampOnce('outForDeliveryAt');
   if (target === DELIVERY_STATUS.ARRIVED) stampOnce('arrivedAt');
-  if (target === DELIVERY_STATUS.DELIVERED) stampOnce('deliveredAt');
+  if (transitionStatuses.includes(DELIVERY_STATUS.DELIVERED)) {
+    stampOnce('deliveredAt');
+    deliveryUpdate.$set.proofPhoto = delivery.proofPhoto || null;
+    deliveryUpdate.$set.proofNote = delivery.proofNote || null;
+    deliveryUpdate.$set.proofOverrideBy = delivery.proofOverrideBy || null;
+    deliveryUpdate.$set.proofOverrideReason = delivery.proofOverrideReason || null;
+    deliveryUpdate.$set.proofVerifiedAt = delivery.proofVerifiedAt || now;
+  }
   if (target === DELIVERY_STATUS.COMPLETED) stampOnce('completedAt');
   if (target === DELIVERY_STATUS.FAILED) {
-    delivery.failedAt = now;
-    delivery.failureReason = failureReason || 'OTHER';
-    delivery.failureNote = failureNote || null;
+    deliveryUpdate.$set.failedAt = now;
+    deliveryUpdate.$set.failureReason = failureReason || 'OTHER';
+    deliveryUpdate.$set.failureNote = failureNote || null;
   }
-  if (target === DELIVERY_STATUS.CANCELLED) delivery.cancelledAt = now;
+  if (target === DELIVERY_STATUS.CANCELLED) deliveryUpdate.$set.cancelledAt = now;
+  if (target === DELIVERY_STATUS.ACCEPTED && actor?.id) {
+    deliveryUpdate.$set.deliveryPerson = delivery.deliveryPerson || actor.id;
+  }
+
+  // Compare-and-set on the state makes duplicate clicks/replayed requests
+  // mutually exclusive and records the transition in the same atomic write.
+  // Some callers pass plain objects (for example from issue-driven helper flows)
+  // rather than a full Mongoose document, so snapshot the state without assuming
+  // `.toObject()` is always present.
+  const expectedDeliveryStatus = delivery.status;
+  const deliveryBeforeUpdate = typeof delivery?.toObject === 'function'
+    ? delivery.toObject({ depopulate: true })
+    : { ...delivery };
+  const previousDeliveryFields = Object.keys(deliveryUpdate.$set).reduce((previous, field) => {
+    if (Object.prototype.hasOwnProperty.call(deliveryBeforeUpdate, field)) {
+      previous[field] = deliveryBeforeUpdate[field];
+    }
+    return previous;
+  }, {});
+  const updatedDelivery = await Delivery.findOneAndUpdate(
+    { _id: delivery._id, status: expectedDeliveryStatus },
+    deliveryUpdate,
+    { returnDocument: 'after', runValidators: true }
+  );
+  if (!updatedDelivery) {
+    throw httpError('This delivery changed while you were updating it. Refresh and try again.', 409);
+  }
+  delivery = updatedDelivery;
 
   if (order) {
     const mapped = STATUS_TO_ORDER[target] || {};
@@ -760,11 +961,7 @@ async function applyDeliveryStatus({
     }
     if (target === DELIVERY_STATUS.OUT_FOR_DELIVERY) order.deliveryStartedAt = order.deliveryStartedAt || now;
     if (target === DELIVERY_STATUS.ARRIVED) order.deliveryArrivedAt = order.deliveryArrivedAt || now;
-    if (target === DELIVERY_STATUS.DELIVERED) {
-      // The handover is proven, but the order is NOT closed yet: the assigned
-      // courier still has to confirm completion. Only COMPLETED finalises the
-      // order, so the customer's "Delivered" and "Completed" timeline steps stay
-      // distinct.
+    if (transitionStatuses.includes(DELIVERY_STATUS.DELIVERED)) {
       order.deliveredAt = order.deliveredAt || now;
     }
     if (target === DELIVERY_STATUS.COMPLETED) {
@@ -782,24 +979,70 @@ async function applyDeliveryStatus({
       order.cancellationProcessedAt = now;
     }
     if (order.delivery) order.delivery = delivery._id;
-    await order.save();
+    try {
+      await order.save();
+    } catch (orderSaveError) {
+      const rollbackSet = { status: expectedDeliveryStatus, ...previousDeliveryFields };
+      const rollbackUnset = Object.keys(deliveryUpdate.$set).reduce((unset, field) => {
+        if (field !== 'status' && !Object.prototype.hasOwnProperty.call(previousDeliveryFields, field)) {
+          unset[field] = 1;
+        }
+        return unset;
+      }, {});
+      const rollbackUpdate = {
+        $set: rollbackSet,
+        $pull: {
+          statusHistory: {
+            status: { $in: transitionStatuses },
+            at: now,
+          },
+        },
+      };
+      if (Object.keys(rollbackUnset).length) rollbackUpdate.$unset = rollbackUnset;
+      try {
+        const rollback = await Delivery.updateOne(
+          {
+            _id: delivery._id,
+            status: target,
+            statusHistory: { $elemMatch: { status: target, at: now } },
+          },
+          rollbackUpdate
+        );
+        if (rollback.modifiedCount !== 1) {
+          console.error(
+            `Could not roll back ${target} delivery transition ${delivery._id} after the order save failed; delivery state changed concurrently`
+          );
+        }
+      } catch (rollbackError) {
+        console.error(
+          `Could not roll back ${target} delivery transition ${delivery._id} after the order save failed:`,
+          rollbackError
+        );
+      }
+      throw orderSaveError;
+    }
 
     try {
       const OrderStatusHistory = require('../models/OrderStatusHistory');
-      await OrderStatusHistory.create({
-        orderId: order._id,
-        previousStatus: from,
-        newStatus: mapped.orderStatus || from,
-        changedBy: actor?.id || null,
-        reason: reason || `Delivery ${humanize(target)}`,
-      });
+      let previousStatus = from;
+      for (const transitionStatus of transitionStatuses) {
+        const transitionMapping = STATUS_TO_ORDER[transitionStatus] || {};
+        const newStatus = transitionMapping.orderStatus || previousStatus;
+        await OrderStatusHistory.create({
+          orderId: order._id,
+          previousStatus,
+          newStatus,
+          changedBy: actor?.id || null,
+          reason: reason || `Delivery ${humanize(transitionStatus)}`,
+        });
+        previousStatus = newStatus;
+      }
     } catch (historyError) {
       console.warn('⚠️ Could not write OrderStatusHistory:', historyError.message);
     }
   }
 
-  await delivery.save();
-  return { delivery, order, from, to: target };
+  return { delivery, order, from, to: target, transitions: transitionStatuses };
 }
 
 // `DELIVERY_STATUSES_FOR_TRANSITIONS` is derived once so a typo in a status
@@ -1017,7 +1260,7 @@ function deliveryHasProof(delivery) {
 }
 
 /**
- * Move a delivery to DELIVERED, enforcing the proof requirement.
+ * Enforce handover proof, then record DELIVERED and COMPLETED atomically.
  *
  * This is the single writer for "the food reached the customer". A courier
  * cannot complete a run on their word alone: they must present a proof photo,
@@ -1034,6 +1277,7 @@ function deliveryHasProof(delivery) {
  */
 async function markDeliveredWithProof({
   delivery,
+  order = null,
   actor = null,
   proofPhoto = null,
   proofNote = null,
@@ -1092,7 +1336,9 @@ async function markDeliveredWithProof({
 
   const result = await applyDeliveryStatus({
     delivery,
+    order,
     status: DELIVERY_STATUS.DELIVERED,
+    completeAfterDelivery: true,
     actor,
     reason: isManagerOverride
       ? `Marked delivered by manager override: ${String(overrideReason).trim()}`
@@ -1388,6 +1634,7 @@ module.exports = {
   calculateDeliveryFee,
   ensureDeliveryForOrder,
   applyDeliveryStatus,
+  requireDeliveryReassignment,
   findDeliveryByReference,
   recordCourierLocation,
   touchCourier,

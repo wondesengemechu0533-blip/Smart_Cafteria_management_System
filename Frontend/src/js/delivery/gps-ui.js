@@ -157,7 +157,7 @@ export function gpsMetricsHtml(snap, measure, order) {
  * by `[data-gps-map]` and the search form by `#geocodeSearch-<orderId>`, and
  * attaches both.
  */
-export function gpsMapHtml(orderId) {
+export function gpsMapHtml(orderId, canPickup = false, navigateUrl = "") {
   if (!mapAvailable()) {
     return `<div class="gps-status gps-muted" data-gps-map-unavailable="${escGps(orderId)}">
       ${escGps(t("map_unavailable_offline", "Live map is unavailable right now."))}
@@ -165,7 +165,20 @@ export function gpsMapHtml(orderId) {
   }
   // The form is a sibling of the map (never a child), so Leaflet's panes can
   // never sit on top of the input or the suggestion dropdown.
-  return geocodeSearchHtml(orderId) + `<div class="d-gps-map" data-gps-map="${escGps(orderId)}"></div>`;
+  const mapButtons = [
+    canPickup
+    ? `<button type="button" class="btn-action btn-pickup d-gps-map-pickup" data-action="pickup" data-order="${escGps(orderId)}">
+        <i class="fa-solid fa-box-open"></i> ${escGps(t("delivery_pick_up", "Pick Up"))}
+      </button>`
+    : "",
+    navigateUrl
+      ? `<a class="btn-action btn-nav d-gps-map-navigate" href="${escGps(navigateUrl)}" target="_blank" rel="noopener">
+          <i class="fa-solid fa-diamond-turn-right"></i> ${escGps(t("delivery_navigate", "Navigate"))}
+        </a>`
+      : "",
+  ].filter(Boolean).join("");
+  return geocodeSearchHtml(orderId) +
+    `<div class="d-gps-map-wrap"><div class="d-gps-map-controls">${mapButtons}</div><div class="d-gps-map" data-gps-map="${escGps(orderId)}"></div></div>`;
 }
 
 function statusPillHtml(status) {

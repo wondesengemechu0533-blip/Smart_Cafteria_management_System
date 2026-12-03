@@ -222,9 +222,7 @@ export async function queryGeolocationPermission() {
  */
 export function watchGeolocationPermission(onChange) {
   const perms = typeof navigator !== "undefined" ? navigator.permissions : null;
-  if (!perms || typeof perms.query !== "function" || typeof perms.addEventListener !== "function") {
-    return () => {};
-  }
+  if (!perms || typeof perms.query !== "function") return () => {};
   let status = null;
   const handler = () => {
     if (status && onChange) onChange(status.state);

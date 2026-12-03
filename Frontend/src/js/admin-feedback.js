@@ -65,6 +65,7 @@ function tr(key, fallback, vars) {
     var cls = "order-badge";
     switch (s) {
       case "PENDING": cls += " pend"; break;
+      case "REVIEWED": cls += " pend"; break;
       case "RESOLVED": cls += " cmp"; break;
       case "ARCHIVED": cls += " cxl"; break;
       default: cls += " pend";
@@ -120,6 +121,7 @@ function tr(key, fallback, vars) {
         '<div class="table-actions">' +
           '<button class="action-btn" data-action="view" data-id="' + (f._id || f.id) + '" title="' + tr('view_details', 'View details') + '"><i class="fa-solid fa-eye"></i></button>' +
           '<button class="action-btn" data-action="reply" data-id="' + (f._id || f.id) + '" title="' + tr('reply', 'Reply') + '"><i class="fa-solid fa-reply"></i></button>' +
+          (String(f.status).toUpperCase() === "PENDING" ? '<button class="action-btn" data-action="review" data-id="' + (f._id || f.id) + '" title="Mark as reviewed"><i class="fa-solid fa-check"></i></button>' : '') +
           '<button class="action-btn danger" data-action="delete" data-id="' + (f._id || f.id) + '" title="' + tr('delete', 'Delete') + '"><i class="fa-solid fa-trash"></i></button>' +
         '</div>' +
         '</td>' +
@@ -189,6 +191,21 @@ function tr(key, fallback, vars) {
         loadFeedback();
       } catch (error) {
         if (window.AdminToast) window.AdminToast.error(error.message || tr('error_update_status', 'Failed to update feedback'));
+      }
+
+      async function markFeedbackReviewed(feedback) {
+        var id = feedback._id || feedback.id;
+        try {
+          await window.AdminAPI.patch("/feedback/" + encodeURIComponent(id) + "/status", {
+            status: "REVIEWED"
+          });
+          feedback.status = "REVIEWED";
+          renderFeedback(window.__feedbackCache || []);
+          if (state.status && state.status !== "REVIEWED") loadFeedback();
+          if (window.AdminToast) window.AdminToast.success("Feedback marked as reviewed");
+        } catch (error) {
+          if (window.AdminToast) window.AdminToast.error(error.message || "Failed to update feedback status");
+        }
       }
       return;
     }
@@ -306,7 +323,8 @@ function tr(key, fallback, vars) {
           return;
         }
 
-        if (action === "view") viewFeedback(feedback);
+        if (action === "review") markFeedbackReviewed(feedback);
+        else if (action === "view") viewFeedback(feedback);
         else if (action === "reply") viewFeedback(feedback);
         else if (action === "delete") deleteFeedback(feedback);
       });
@@ -333,22 +351,12 @@ function tr(key, fallback, vars) {
   }
 
   function setupRealtime() {
-    try {
-      const token = localStorage.getItem("auth_token");
-      if (!token || typeof io === "undefined") {
-        // Try dynamic load
-        if (typeof io === "undefined") {
-          const s = document.createElement("script");
-          s.src = "/public/assets/vendor/js/socket.io-4.7.5.min.js";
-          s.onload = setupRealtime;
-          document.head.appendChild(s);
-        }
-        return;
-      }
-      const socket = io(window.__API_BASE, { auth: { token }, transports: ["websocket", "polling"] });
-      socket.on("connect", () => {
-        socket.emit("join:admin");
-      });
+    let bound = false;
+    function bindSharedSocket() {
+      const socket = window.ScosSocketBridge;
+      if (bound) return true;
+      if (!socket || typeof socket.on !== "function") return false;
+      bound = true;
       socket.on("feedback:new", () => {
         if (window.AdminToast) window.AdminToast.info(tr('new_feedback_received', 'New feedback received'));
         loadFeedback();
@@ -357,9 +365,12 @@ function tr(key, fallback, vars) {
         // In case admin also gets notifications
         loadFeedback();
       });
-    } catch (e) {
-      console.warn("Admin realtime setup failed", e);
+      const token = localStorage.getItem("auth_token");
+      if (token) socket.connect(token);
+      return true;
     }
+    if (bindSharedSocket()) return;
+    window.addEventListener("scos:socket-bridge-ready", bindSharedSocket, { once: true });
   }
 
   document.addEventListener("DOMContentLoaded", init);

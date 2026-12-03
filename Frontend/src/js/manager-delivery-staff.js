@@ -216,13 +216,15 @@
       }
 
       // Send to backend
-      window.AdminAPI.post("/deliveries/staff", {
+      var staffPayload = {
         name: name,
         phone: phone,
         email: email,
-        username: username,
         password: password
-      })
+      };
+      if (username) staffPayload.username = username;
+
+      window.AdminAPI.post("/deliveries/staff", staffPayload)
       .then(function (res) {
         // Close modal (the overlay IS #addDeliveryStaffModal)
         closeModal("addDeliveryStaffModal");
@@ -518,26 +520,15 @@
   }
 
   function setupSocket() {
-    if (typeof window.io === "undefined") return;
-
-    var token = localStorage.getItem("auth_token");
-    if (!token) return;
-
-    try {
-      var socket = window.io(window.SOCKET_URL || undefined, {
-        transports: ["websocket", "polling"],
-        auth: { token: token }
-      });
-
-      socket.on("connect", function () {
-        socket.emit("join:admin", {});
-        socket.emit("join:delivery", {});
-        // Refresh staff list on connection
-        loadStaff();
-      });
-
-      socket.on("delivery:staff", function (staffRow) {
-        // Update specific staff member in the list
+    var bound = false;
+    function bindSharedSocket() {
+      var client = window.ScosSocketBridge;
+      if (bound) return true;
+      if (!client || typeof client.on !== "function") return false;
+      bound = true;
+      client.on("connect", loadStaff);
+      client.on("delivery:staff", function (staffRow) {
+        if (!staffRow) return;
         var idx = deliveryStaff.findIndex(function (s) { return s.id === staffRow.id || s._id === staffRow.id; });
         if (idx !== -1) {
           deliveryStaff[idx] = staffRow;
@@ -547,10 +538,12 @@
           renderStaffTable();
         }
       });
-
-    } catch (e) {
-      // Socket.io not fully loaded; polling handles it
+      var token = localStorage.getItem("auth_token");
+      if (token) client.connect(token);
+      return true;
     }
+    if (bindSharedSocket()) return;
+    window.addEventListener("scos:socket-bridge-ready", bindSharedSocket, { once: true });
   }
 
   // Initialize when DOM is ready

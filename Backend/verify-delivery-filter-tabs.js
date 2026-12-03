@@ -15,6 +15,8 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const DeliveryModel = require(path.join(__dirname, 'src', 'models', 'Delivery'));
+const deliveryController = require(path.join(__dirname, 'src', 'controllers', 'delivery.controller'));
 
 const ROOT = path.join(__dirname, '..');
 const PAGE = path.join(ROOT, 'Frontend', 'src', 'pages', 'delivery', 'deliveries.html');
@@ -144,7 +146,7 @@ function loadShared(sandbox) {
   const src = fs.readFileSync(SHARED, 'utf8').replace(/^export\s+/gm, '');
   vm.createContext(sandbox);
   vm.runInContext(
-    src + '\nglobalThis.__shared = { esc, tr, statusLabel, deliveryState, normalizeStatus, itemsChips, deliveryAddress, deliveryPhone, deliveryCoords, navUrl, getMyUserId, isAssignedToMe, apiErrorMessage, setRefreshLoading, money, statusClass };',
+    src + '\nglobalThis.__shared = { esc, tr, statusLabel, deliveryState, normalizeStatus, itemsChips, deliveryAddress, deliveryPhone, navUrl, getMyUserId, isAssignedToMe, apiErrorMessage, setRefreshLoading, money, statusClass };',
     sandbox,
     { filename: SHARED }
   );
@@ -164,6 +166,28 @@ function loadQueue(sandbox) {
 }
 
 const ORDERS = [
+  {
+    orderId: 'D-RECEIVED', customerName: 'Received One', totalAmount: 80, deliveryFee: 10, paymentStatus: 'PAID',
+    status: 'PENDING', deliveryAcceptanceStatus: 'PENDING_ACCEPTANCE',
+    deliveryInfo: { subCity: 'Bole', location: 'House 0', phone: '0699' }, items: [{ name: 'Soup', quantity: 1 }],
+  },
+  {
+    orderId: 'D-PREPARING', customerName: 'Preparing One', totalAmount: 90, deliveryFee: 10, paymentStatus: 'PAID',
+    status: 'PREPARING', deliveryAcceptanceStatus: 'PENDING_ACCEPTANCE',
+    deliveryInfo: { subCity: 'Bole', location: 'House 0A', phone: '0698' }, items: [{ name: 'Pasta', quantity: 1 }],
+  },
+  {
+    orderId: 'D-SENT', customerName: 'Sent One', totalAmount: 95, deliveryFee: 10, paymentStatus: 'PAID',
+    status: 'READY_FOR_DELIVERY', deliveryStatus: 'ACCEPTED', deliveryAcceptanceStatus: 'ACCEPTED',
+    deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider' },
+    deliveryInfo: { subCity: 'Bole', location: 'House 0B', phone: '0697' }, items: [{ name: 'Pasta', quantity: 1 }],
+  },
+  {
+    orderId: 'D-ACCEPTED-NOT-READY', customerName: 'Accepted Before Ready', totalAmount: 100,
+    deliveryFee: 10, paymentStatus: 'PAID', status: 'PREPARING', deliveryStatus: 'ACCEPTED',
+    deliveryAcceptanceStatus: 'ACCEPTED', deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider' },
+    deliveryInfo: { subCity: 'Bole', location: 'House 0C', phone: '0696' }, items: [{ name: 'Pasta', quantity: 1 }],
+  },
   {
     orderId: 'D-READY', customerName: 'Ready One', totalAmount: 100, deliveryFee: 10, paymentStatus: 'PAID',
     status: 'READY', deliveryStatus: 'ACCEPTED', deliveryAcceptanceStatus: 'ACCEPTED',
@@ -194,6 +218,34 @@ const ORDERS = [
     deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider' },
     deliveryInfo: { subCity: 'Bole', location: 'House 5', phone: '0704' }, items: [{ name: 'Misir', quantity: 1 }],
   },
+  {
+    orderId: 'D-COMPLETED', customerName: 'Completed One', totalAmount: 155, deliveryFee: 10, paymentStatus: 'PAID',
+    status: 'COMPLETED', deliveryStatus: 'COMPLETED', deliveryAcceptanceStatus: 'ACCEPTED',
+    deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider' },
+    deliveryInfo: { subCity: 'Bole', location: 'House 5A', phone: '0706' }, items: [{ name: 'Misir', quantity: 1 }],
+  },
+  {
+    orderId: 'D-FAILED', customerName: 'Failed One', totalAmount: 155, deliveryFee: 10, paymentStatus: 'PAID',
+    status: 'FAILED', deliveryStatus: 'FAILED', deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider' },
+    deliveryInfo: { subCity: 'Bole', location: 'House 5B', phone: '0707' }, items: [{ name: 'Misir', quantity: 1 }],
+  },
+  {
+    orderId: 'D-CANCELLED', customerName: 'Cancelled One', totalAmount: 155, deliveryFee: 10, paymentStatus: 'PAID',
+    status: 'CANCELLED', deliveryStatus: 'CANCELLED', deliveryStaffAssigned: { id: 'RIDER1', name: 'Rider' },
+    deliveryInfo: { subCity: 'Bole', location: 'House 5C', phone: '0708' }, items: [{ name: 'Misir', quantity: 1 }],
+  },
+];
+
+const AVAILABLE = [
+  {
+    ...ORDERS[0],
+    orderId: 'D-CLAIM',
+    status: 'READY_FOR_DELIVERY',
+    deliveryStatus: 'REQUESTED',
+    deliveryAcceptanceStatus: 'PENDING_ACCEPTANCE',
+    deliveryStaffAssigned: null,
+    deliveryPersonId: null,
+  },
 ];
 
 const PAST = [
@@ -207,28 +259,25 @@ const PAST = [
 
 /**
  * Expected visible order ids per tab, derived independently of the page.
- *
- * D-PICKED deliberately keeps `status: 'READY'` while its `deliveryStatus` has
- * already advanced to PICKED_UP - that is what the backend really sends (it holds
- * order.status at READY until pickup). It must therefore appear under "picked" and
- * NOT under "ready": each card belongs to exactly one stage tab, and the stage
- * tabs must sum to "All". An earlier version of this fixture expected it in both,
- * which is why the double-count passed this file.
+ * All contains active delivery work, including handovers awaiting completion;
+ * completed/failed/cancelled deliveries stay out and remain in History.
  */
 const EXPECTED = {
-  ready: ['D-READY'],
+  ready: ['D-SENT', 'D-READY', 'D-CLAIM'],
   picked: ['D-PICKED'],
   out: ['D-OUT'],
   arrived: ['D-ARRIVED'],
-  delivered: ['D-DELIVERED'],
-  past: ['D-DONE'],
-  all: ['D-READY', 'D-PICKED', 'D-OUT', 'D-ARRIVED', 'D-DELIVERED'],
+  delivered: [],
+  all: [
+    'D-RECEIVED', 'D-PREPARING', 'D-SENT', 'D-ACCEPTED-NOT-READY', 'D-READY', 'D-PICKED',
+    'D-OUT', 'D-ARRIVED', 'D-DELIVERED', 'D-CLAIM',
+  ],
 };
 
 function makePage() {
   const nodes = {};
   ['deliveryList', 'errorBanner', 'refreshBtn', 'statReady', 'statOut', 'statArrived',
-    'statAssignedMe', 'statAwaitingComplete', 'statCompleted'].forEach((id) => {
+    'statAwaitingComplete', 'statCompleted'].forEach((id) => {
     nodes[id] = el(id);
   });
 
@@ -271,6 +320,7 @@ function makePage() {
     api: {
       get: async (p) => {
         if (p === '/deliveries/mine') return { orders: ORDERS };
+        if (p === '/deliveries/available') return { orders: AVAILABLE };
         if (p === '/deliveries/my-history?status=completed') return { orders: PAST };
         return { orders: [] };
       },
@@ -338,9 +388,10 @@ function renderedIds(html) {
 
   await check('the page renders a tab for every delivery stage plus All', () => {
     const filters = defs.map((t) => t.filter);
-    ['ready', 'picked', 'out', 'arrived', 'delivered', 'past', 'all'].forEach((f) => {
+    ['ready', 'picked', 'out', 'arrived', 'all'].forEach((f) => {
       assert(filters.includes(f), `tab "${f}" is missing from deliveries.html`);
     });
+    assert(!filters.includes('past'), 'Completed history should not appear in the Delivery Queue tabs');
   });
 
   const page = makePage();
@@ -366,28 +417,108 @@ function renderedIds(html) {
     });
   }
 
-  await check('a stage tab really narrows the list (it is not a no-op)', () => {
-    const widths = [];
-    for (const def of defs) {
-      clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === def.filter));
-      widths.push(renderedIds(page.nodes.deliveryList.innerHTML).length);
-    }
-    assert(new Set(widths).size > 1, `every tab rendered the same number of cards: ${widths.join(',')}`);
+  await check('All shows active work and retains the Claim Delivery action', () => {
+    clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === 'all'));
+    const html = page.nodes.deliveryList.innerHTML;
+    assert(renderedIds(html).join(',') === EXPECTED.all.join(','),
+      `expected all lifecycle orders [${EXPECTED.all.join(', ')}], rendered [${renderedIds(html).join(', ')}]`);
+    assert(html.includes('Claim Delivery'), 'claimable order is missing its claim action');
+    assert(!html.includes('btn-nav') && !html.includes('>Navigate<'),
+      'Navigate should not appear in the Delivery Queue');
+    ['D-RECEIVED', 'D-PREPARING', 'D-SENT', 'D-READY', 'D-CLAIM', 'D-PICKED',
+      'D-OUT', 'D-ARRIVED', 'D-DELIVERED', 'D-ACCEPTED-NOT-READY'].forEach((id) => {
+      assert(html.includes(id), `${id} should appear under All`);
+    });
+    assert(html.includes('D-DELIVERED'), 'Delivered orders must remain until completion is confirmed');
+    assert(!html.includes('D-COMPLETED'), 'completed orders must be removed from the active queue');
+    assert(!html.includes('D-FAILED'), 'failed orders must be removed from the active queue');
+    assert(!html.includes('D-CANCELLED'), 'cancelled orders must be removed from the active queue');
   });
 
-  await check('the stage tabs partition "All": no card is in two tabs', () => {
+  await check('completed delivery count appears in stats but completed orders stay out of the queue', () => {
+    return new Promise((resolve) => setTimeout(resolve, 0)).then(() => {
+      assert(String(page.nodes.statCompleted.textContent) === '1',
+      `expected completed count 1, got "${page.nodes.statCompleted.textContent}"`);
+      clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === 'all'));
+      assert(!renderedIds(page.nodes.deliveryList.innerHTML).includes('D-DONE'),
+        'completed history must not appear in the active queue');
+    });
+  });
+
+  await check('backend queue filtering keeps active work and removes final outcomes', async () => {
+    const originalFind = DeliveryModel.find;
+    const closedDeliveryRows = [
+      { order: 'completed-id', status: 'COMPLETED' },
+      { order: 'failed-id', status: 'FAILED' },
+      { order: 'cancelled-id', status: 'CANCELLED' },
+    ];
+    DeliveryModel.find = () => {
+      const query = {
+        select() { return query; },
+        lean() { return query; },
+        then(resolve, reject) {
+          return Promise.resolve(closedDeliveryRows).then(resolve, reject);
+        },
+      };
+      return query;
+    };
+    try {
+      const result = await deliveryController._internal.removeClosedDeliveries([
+        { _id: 'new-id', orderStatus: 'READY', deliveryStatus: 'REQUESTED' },
+        { _id: 'accepted-id', orderStatus: 'READY', deliveryStatus: 'ACCEPTED' },
+        { _id: 'delivered-id', orderStatus: 'READY', deliveryStatus: 'DELIVERED' },
+        { _id: 'legacy-delivered-id', orderStatus: 'DELIVERED' },
+        { _id: 'completed-id', orderStatus: 'READY' },
+        { _id: 'failed-id', orderStatus: 'READY' },
+        { _id: 'cancelled-id', orderStatus: 'READY' },
+      ]);
+      assert(
+        result.map((order) => order._id).join(',') === 'new-id,accepted-id,delivered-id,legacy-delivered-id',
+        `expected new, active, and awaiting-completion orders, received [${result.map((order) => order._id).join(', ')}]`
+      );
+    } finally {
+      DeliveryModel.find = originalFind;
+    }
+  });
+
+  await check('delivery maps provide Navigate using saved coordinates or address', () => {
+    const gpsUi = fs.readFileSync(
+      path.join(ROOT, 'Frontend', 'src', 'js', 'delivery', 'gps-ui.js'), 'utf8'
+    );
+    assert(gpsUi.includes('d-gps-map-navigate') && gpsUi.includes('href="${escGps(navigateUrl)}"'),
+      'the map Navigate link is missing');
+    const withCoordinates = page.sandbox.__shared.navUrl({
+      deliveryInfo: { latitude: 9.1, longitude: 38.7, deliveryAddress: 'Somewhere' },
+    });
+    assert(withCoordinates.includes('destination=9.1%2C38.7'),
+      `expected coordinates as the map destination, got ${withCoordinates}`);
+    const withAddress = page.sandbox.__shared.navUrl({
+      deliveryInfo: { deliveryAddress: 'Bole, House 4' },
+    });
+    assert(withAddress.includes('destination=Bole%2C%20House%204'),
+      `expected delivery address as fallback destination, got ${withAddress}`);
+    assert(!page.sandbox.__shared.navUrl({ deliveryInfo: {} }),
+      'do not render a Navigate destination when the order has no address or coordinates');
+  });
+
+  await check('a stage tab really narrows the list (it is not a no-op)', () => {
+    const contents = [];
+    for (const def of defs) {
+      clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === def.filter));
+      contents.push(renderedIds(page.nodes.deliveryList.innerHTML).join(','));
+    }
+    assert(new Set(contents).size > 1, `every tab rendered the same cards: ${contents.join(' | ')}`);
+  });
+
+  await check('status tabs do not duplicate orders across stages', () => {
     // The bug this guards: `isAwaitingPickup()` used to read `order.status` on its
     // own, and the backend keeps order.status === 'READY' until the courier picks
     // the food up. A PICKED_UP delivery therefore matched BOTH "ready" (via
     // status) and "picked" (via deliveryStatus), so the stage counts summed to
     // more than "All" and one card showed up under two tabs.
-    clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === 'all'));
-    const allIds = renderedIds(page.nodes.deliveryList.innerHTML);
-
     const seen = new Map();
     for (const def of defs) {
-      if (def.filter === 'all' || def.filter === 'past') continue; // `past` is a
-      // separate terminal-only request, so it is legitimately disjoint.
+      if (def.filter === 'all') continue;
       clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === def.filter));
       renderedIds(page.nodes.deliveryList.innerHTML).forEach((id) => {
         if (!seen.has(id)) seen.set(id, []);
@@ -402,30 +533,24 @@ function renderedIds(html) {
         doubled.map(([id, tabs]) => `${id} -> [${tabs.join(', ')}]`).join('; ')
     );
 
-    const stageSum = ['ready', 'picked', 'out', 'arrived', 'delivered'].reduce((sum, f) => {
-      clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === f));
-      return sum + renderedIds(page.nodes.deliveryList.innerHTML).length;
-    }, 0);
     assert(
-      stageSum === allIds.length,
-      `the stage tabs hold ${stageSum} cards but "All" holds ${allIds.length}; ` +
-        'a card is being counted twice or dropped entirely'
+      [...seen.keys()].sort().join(',') ===
+        ['D-SENT', 'D-READY', 'D-CLAIM', 'D-PICKED', 'D-OUT', 'D-ARRIVED'].sort().join(','),
+      `status tabs should cover new and active stage orders, got [${[...seen.keys()].join(', ')}]`
     );
   });
 
-  await check('a picked-up delivery is NOT still listed as awaiting pickup', () => {
-    // The concrete production case: order.status stays 'READY' while deliveryStatus
-    // has already advanced, exactly as the backend serializes a picked-up run.
+  await check('stage tabs show their matching assigned deliveries', () => {
     clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === 'picked'));
     const picked = renderedIds(page.nodes.deliveryList.innerHTML);
-    assert(picked.includes('D-PICKED'), `the picked tab lost D-PICKED: [${picked.join(', ')}]`);
+    assert(picked.join(',') === 'D-PICKED', `expected picked-up order: [${picked.join(', ')}]`);
 
-    clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === 'ready'));
-    const ready = renderedIds(page.nodes.deliveryList.innerHTML);
-    assert(
-      !ready.includes('D-PICKED'),
-      `D-PICKED has deliveryStatus PICKED_UP but still shows under "ready": [${ready.join(', ')}]`
-    );
+    ['out', 'arrived'].forEach((filter) => {
+      clickOn(page, page.tabs.find((t) => t.getAttribute('data-filter') === filter));
+      const shown = renderedIds(page.nodes.deliveryList.innerHTML);
+      assert(shown.join(',') === EXPECTED[filter].join(','),
+        `${filter} should show [${EXPECTED[filter].join(', ')}], rendered [${shown.join(', ')}]`);
+    });
   });
 
   await check('the tab bar survives a re-render (delegated, not per-node)', () => {
@@ -549,6 +674,26 @@ function renderedIds(html) {
         `tab "${filter}" shows "${badge.textContent}" instead of a real count after a successful reload`
       );
     });
+  });
+
+  await check('a board timeout falls back to persisted assigned deliveries', async () => {
+    const fallback = makePage();
+    fallback.sandbox.api.get = async (endpoint) => {
+      if (endpoint === '/deliveries/board') throw new Error('Request timed out. Please try again.');
+      if (endpoint === '/deliveries/mine') return { orders: ORDERS };
+      return { orders: [] };
+    };
+    await fallback.queue.loadQueues();
+    const shown = renderedIds(fallback.nodes.deliveryList.innerHTML);
+    assert(shown.includes('D-READY'), 'the saved assigned order was not rendered from the fallback query');
+    assert(shown.includes('D-DELIVERED'), 'delivered work must remain until completion is confirmed');
+    assert(!shown.includes('D-COMPLETED'), 'completed work must stay out of the fallback queue');
+    assert(!shown.includes('D-FAILED'), 'failed work must stay out of the fallback queue');
+    assert(!shown.includes('D-CANCELLED'), 'cancelled work must stay out of the fallback queue');
+    assert(
+      fallback.nodes.errorBanner.textContent.includes('shared delivery queue is temporarily unavailable'),
+      'the page did not explain that it is showing only persisted assigned work'
+    );
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

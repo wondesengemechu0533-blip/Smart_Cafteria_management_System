@@ -341,7 +341,7 @@ Object.assign(Order, {
 // --- silent collaborators (no notifications/audit in this harness) ----------
 
 // `Setting` is stubbed to an empty store so the real `getSettingsMap()` runs
-// and falls back to the real DEFAULT_SETTINGS (capacity guard, cancel policy).
+// and falls back to the real DEFAULT_SETTINGS (cancel policy).
 // Without this, `assignCourier` would buffer against a non-existent database.
 const Setting = require(`${ROOT}/src/models/Setting`);
 Setting.find = () => queryObj([]);

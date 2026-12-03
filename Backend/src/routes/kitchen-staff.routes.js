@@ -57,7 +57,7 @@ router.post('/shifts', authorize('admin', 'manager'), createKitchenShift);
  * page's handleAuthError(), which stopped the 60s polling loop.
  *
  * The controller resolves the shift against the CALLER's own staffId, so for a
- * manager with no shift of their own it returns 404 with
+ * manager with no shift of their own it returns 200 with
  * { success: true, shift: null, dayShifts: [], reason: 'none' } - which the
  * page already renders as "No shift scheduled right now".
  */

@@ -174,8 +174,16 @@ check('every transition target is itself a known status', () => {
   }
 });
 
-check('assignable statuses are exactly the pre-pickup states', () => {
-  assert.deepStrictEqual(svc.ASSIGNABLE_STATUSES.sort(), ['ACCEPTED', 'ASSIGNED', 'PICKED_UP', 'REQUESTED']);
+check('assignable statuses include reassignment and in-flight handoff states', () => {
+  assert.deepStrictEqual(svc.ASSIGNABLE_STATUSES.slice().sort(), [
+    'ACCEPTED',
+    'ARRIVED',
+    'ASSIGNED',
+    'OUT_FOR_DELIVERY',
+    'PICKED_UP',
+    'REASSIGNMENT_REQUIRED',
+    'REQUESTED',
+  ]);
 });
 
 check('GPS is only accepted while the courier is moving the order', () => {

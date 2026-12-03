@@ -1,4 +1,5 @@
 const OrderStatusHistory = require('../models/OrderStatusHistory');
+const Notification = require('../models/Notification');
 
 /**
  * Order lifecycle step 2 -> 3: "Payment successful -> Order = PENDING ->
@@ -101,6 +102,38 @@ async function releaseOrderToKitchen(order, { actorId = null, reason = 'Payment 
       }
     } catch (notifError) {
       console.warn(`⚠️ New order notification failed for #${order.orderId}:`, notifError.message);
+    }
+
+    try {
+      // Let the customer know the paid order reached the kitchen queue. The
+      // stable event key prevents repeated payment callbacks from duplicating it.
+      const eventKey = Notification.buildEventKey('customer', 'received', order.orderId);
+      const notification = await Notification.create({
+        userId: order.userId,
+        title: 'Order Received',
+        message: `Your order #${order.orderId} has been received by the kitchen.`,
+        type: 'status_update',
+        orderId: order.orderId,
+        link: `/src/pages/customer/order-tracking.html?orderId=${encodeURIComponent(order.orderId)}`,
+        eventKey,
+        meta: { orderType: order.orderType, orderStatus: 'PENDING' },
+        isRead: false,
+      });
+
+      emitSocketEvent(`user:${order.userId}`, 'notification:new', {
+        id: notification._id,
+        title: notification.title,
+        message: notification.message,
+        type: notification.type,
+        orderId: notification.orderId,
+        link: notification.link,
+        eventKey: notification.eventKey,
+        meta: notification.meta,
+        isRead: notification.isRead,
+        createdAt: notification.createdAt,
+      });
+    } catch (notificationError) {
+      console.warn(`⚠️ Customer order-received notification failed for #${order.orderId}:`, notificationError.message);
     }
   }
 

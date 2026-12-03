@@ -3,6 +3,7 @@ const Order = require('../models/Order');
 const User = require('../models/User');
 const OrderStatusHistory = require('../models/OrderStatusHistory');
 const Delivery = require('../models/Delivery');
+const DeliveryIssue = require('../models/DeliveryIssue');
 const DeliveryLocation = require('../models/DeliveryLocation');
 const deliveryService = require('../services/delivery.service');
 const { computeOrderCharges } = require('../services/finance.service');
@@ -40,6 +41,12 @@ const DELIVERY_FLOW = [
 ];
 
 const MANAGEMENT_ROLE_LIST = ['admin', 'system_admin', 'cafeteria_admin', 'manager'];
+
+function runDetached(label, task) {
+  void Promise.resolve()
+    .then(task)
+    .catch((error) => console.warn(`${label}:`, error.message));
+}
 
 /**
  * Server-side GPS update throttle. The client already only sends meaningful
@@ -224,32 +231,145 @@ function effectiveStatus(order, delivery) {
 }
 
 // Active delivery states where GPS tracking and assignment changes are allowed.
-const ACTIVE_DELIVERY_STATUSES = ['PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED'];
+const ACTIVE_DELIVERY_STATUSES = ['PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED', 'REASSIGNMENT_REQUIRED'];
 
-// All non-terminal statuses a delivery order can be in while still actionable
+// All undelivered statuses a delivery order can be in while still actionable
 // (assigned rider must see PENDING/PREPARING orders too so they can Accept as
 // soon as the manager assigns them, not only once the kitchen marks READY).
-// DELIVERED is included on purpose: the handover is proven, but the assigned
-// courier still owns the delivery until they close it out as COMPLETED. This is
-// what keeps the active list and the history list from ever overlapping.
-const MY_ACTIVE_STATUSES_UPPER = ['PENDING', 'PREPARING', 'READY', 'READY_FOR_DELIVERY', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED', 'DELIVERED'];
-const MY_ACTIVE_STATUSES_LOWER = ['pending', 'preparing', 'ready', 'ready_for_delivery', 'picked_up', 'out_for_delivery', 'arrived', 'delivered'];
+const MY_ACTIVE_STATUSES_UPPER = ['PENDING', 'PREPARING', 'READY', 'READY_FOR_DELIVERY', 'PICKED_UP', 'OUT_FOR_DELIVERY', 'ARRIVED'];
+const MY_ACTIVE_STATUSES_LOWER = ['pending', 'preparing', 'ready', 'ready_for_delivery', 'picked_up', 'out_for_delivery', 'arrived'];
+const DELIVERY_CAPACITY_STATUSES = [
+  DELIVERY_STATUS.REQUESTED,
+  DELIVERY_STATUS.ASSIGNED,
+  DELIVERY_STATUS.ACCEPTED,
+  DELIVERY_STATUS.PICKED_UP,
+  DELIVERY_STATUS.OUT_FOR_DELIVERY,
+  DELIVERY_STATUS.ARRIVED,
+];
+const ACTIVE_ASSIGNED_DELIVERY_STATUSES = [
+  DELIVERY_STATUS.REQUESTED,
+  DELIVERY_STATUS.ASSIGNED,
+  DELIVERY_STATUS.ACCEPTED,
+  DELIVERY_STATUS.PICKED_UP,
+  DELIVERY_STATUS.OUT_FOR_DELIVERY,
+  DELIVERY_STATUS.ARRIVED,
+];
+const COMPLETED_STATUS_VALUES = ['COMPLETED', 'completed', 'Completed'];
 
-/** Terminal delivery states - the only things that belong in history. */
-const FINAL_STATUSES_UPPER = ['COMPLETED', 'FAILED', 'CANCELLED'];
-const FINAL_STATUSES_LOWER = ['completed', 'Completed', 'failed', 'cancelled'];
+function applyNotCompletedOrderFilter(filter) {
+  filter.$nor = [
+    { orderStatus: { $in: COMPLETED_STATUS_VALUES } },
+    { status: { $in: COMPLETED_STATUS_VALUES } },
+    { deliveryStatus: { $in: COMPLETED_STATUS_VALUES } },
+  ];
+  return filter;
+}
 
-/** Filter: delivery orders assigned to `staffId` that are not yet terminal. */
-function myActiveDeliveryFilter(staffId, base) {
-  return {
-    ...base,
+/**
+ * Count a courier's real, unfinished delivery jobs.
+ *
+ * Delivery.status is authoritative. Counting the Order's mirrored status with
+ * an OR can count stale kitchen/order values after a Delivery was completed or
+ * cancelled, which is how riders can be incorrectly told they are over the
+ * configured limit. The Order fallback is only for pre-migration rows that
+ * have no corresponding Delivery record; some older rows have a missing or
+ * stale Order.delivery pointer even though their Delivery record exists.
+ */
+async function countActiveDeliveriesForStaff(staffId, { excludeDeliveryId = null, excludeOrderId = null } = {}) {
+  const deliveryFilter = {
+    deliveryPerson: staffId,
+    status: { $in: DELIVERY_CAPACITY_STATUSES },
+  };
+  if (excludeDeliveryId) deliveryFilter._id = { $ne: excludeDeliveryId };
+
+  const legacyOrderFilter = {
     orderType: 'delivery',
     deliveryStaffAssigned: staffId,
+    delivery: null,
     $or: [
       { orderStatus: { $in: MY_ACTIVE_STATUSES_UPPER } },
       { status: { $in: MY_ACTIVE_STATUSES_LOWER } },
     ],
   };
+  if (excludeOrderId) legacyOrderFilter._id = { $ne: excludeOrderId };
+
+  const [activeDeliveries, legacyActiveOrders] = await Promise.all([
+    Delivery.countDocuments(deliveryFilter),
+    Order.find(legacyOrderFilter).select('_id').lean(),
+  ]);
+  if (!legacyActiveOrders.length) return activeDeliveries;
+
+  // Do not count an Order as legacy just because its `delivery` pointer is
+  // missing. Older/mismatched records can still have a Delivery linked back
+  // through Delivery.order, which is already included in activeDeliveries.
+  const linkedDeliveries = await Delivery.find({
+    order: { $in: legacyActiveOrders.map((order) => order._id) },
+  }).select('order').lean();
+  const ordersWithDelivery = new Set(linkedDeliveries.map((delivery) => String(delivery.order)));
+  const distinctLegacyCount = legacyActiveOrders.reduce(
+    (count, order) => count + (ordersWithDelivery.has(String(order._id)) ? 0 : 1),
+    0
+  );
+
+  return activeDeliveries + distinctLegacyCount;
+}
+
+/** Terminal delivery states - the only things that belong in history. */
+const FINAL_STATUSES_UPPER = ['COMPLETED', 'FAILED', 'CANCELLED'];
+const FINAL_STATUSES_LOWER = ['completed', 'Completed', 'failed', 'cancelled'];
+
+/** Filter: assigned delivery orders until they reach COMPLETED. */
+function myActiveDeliveryFilter(staffId, base) {
+  return applyNotCompletedOrderFilter({
+    ...base,
+    orderType: 'delivery',
+    deliveryStaffAssigned: staffId,
+  });
+}
+
+async function findAssignedActiveOrders(staffId, { projection = null, limit = null } = {}) {
+  const deliveryRows = await Delivery.find({
+    deliveryPerson: staffId,
+    status: { $ne: DELIVERY_STATUS.COMPLETED },
+  }).select('order').lean();
+  const deliveryOrderIds = deliveryRows.map((row) => row.order);
+  const ownership = [
+    { deliveryStaffAssigned: staffId },
+    ...(deliveryOrderIds.length ? [{ _id: { $in: deliveryOrderIds } }] : []),
+  ];
+  let query = Order.find(applyNotCompletedOrderFilter({ orderType: 'delivery', $or: ownership }))
+    .populate('deliveryStaffAssigned', 'name phone role')
+    .sort({ orderTime: 1 });
+  if (projection) query = query.select(projection);
+  if (limit) query = query.limit(limit);
+  return query;
+}
+
+async function removeClosedDeliveries(orders) {
+  if (!orders.length) return orders;
+
+  const closedStatuses = ['COMPLETED', 'FAILED', 'CANCELLED'];
+  const deliveries = await Delivery.find({
+    order: { $in: orders.map((order) => order._id) },
+  }).select('order status').lean();
+  const closedOrderIds = new Set(
+    deliveries
+      .filter((delivery) => {
+        const status = deliveryService.normalizeStatus(delivery.status).toUpperCase();
+        return closedStatuses.includes(status);
+      })
+      .map((delivery) => String(delivery.order))
+  );
+
+  // Delivery.status is authoritative when present. Closed deliveries belong
+  // in History, not the active queue; legacy Order status is the fallback.
+  return orders.filter((order) => {
+    if (closedOrderIds.has(String(order._id))) return false;
+    const orderStatus = String(order.orderStatus || '').toUpperCase();
+    const status = String(order.status || '').toUpperCase();
+    const deliveryStatus = String(order.deliveryStatus || '').toUpperCase();
+    return ![orderStatus, status, deliveryStatus].some((value) => closedStatuses.includes(value));
+  });
 }
 
 function isManagerActor(role) {
@@ -384,12 +504,13 @@ const BOARD_ORDER_FIELDS = [
 ].join(' ');
 
 /**
- * The Delivery half of the same projection. Only the fields serializeDelivery()
- * reads are fetched - it drops the proof-of-delivery OTP material, the money
- * mirror and the hold bookkeeping, none of which any board consumer looks at.
+ * The Delivery half of the same projection. Only fields needed by the delivery
+ * board are fetched. Proof-of-delivery OTP material, the money mirror and
+ * detailed hold bookkeeping are omitted; the hold flag and issue count are
+ * included so a reassigned courier sees an existing problem on the order card.
  *
- * statusHistory IS kept: serializeDelivery() emits it verbatim, and including it
- * here keeps the board's response byte-identical to before.
+ * Active cards do not consume audit histories. They remain persisted in MongoDB
+ * and are loaded by the history/detail endpoints when needed.
  *
  * RULE: same as BOARD_ORDER_FIELDS - keep this in step with serializeDelivery().
  */
@@ -405,6 +526,8 @@ const BOARD_DELIVERY_FIELDS = [
   'deliveredAt',
   'completedAt',
   'currentLocation',
+  'onHold',
+  'openIssueCount',
   'pickupLocation',
   'destination',
   'distanceKm',
@@ -414,7 +537,7 @@ const BOARD_DELIVERY_FIELDS = [
   'failureNote',
   'failedAt',
   'retryCount',
-  'statusHistory',
+  'reassignmentFromStatus',
 ].join(' ');
 
 /** Apply the lean board projection to an Order query. */
@@ -474,6 +597,7 @@ function serializeDelivery(order, delivery) {
     deliveryFee: order.deliveryFee || 0,
     totalAmount: order.totalAmount,
     status,
+    orderStatus: order.orderStatus,
     deliveryInfo: info,
     deliveryAddress: destination.address,
     currentLocation: deliveryLocation,
@@ -535,13 +659,20 @@ function serializeDelivery(order, delivery) {
     failedAt: delivery ? delivery.failedAt : null,
     retryCount: delivery ? delivery.retryCount || 0 : 0,
     // --- lifecycle flags so the UI never guesses ---
-    isActive: ACTIVE_DELIVERY_STATUSES.includes(status),
-    // DELIVERED is handed over but NOT terminal: the courier still has to close
-    // it out, and only COMPLETED finalises the order.
-    isTerminal: ['COMPLETED', 'FAILED', 'CANCELLED'].includes(status),
-    isOpen: !['COMPLETED', 'FAILED', 'CANCELLED'].includes(status),
+    isActive: delivery
+      ? !deliveryService.isTerminal(deliveryStatus)
+      : ACTIVE_DELIVERY_STATUSES.includes(status),
+    // A successful handover is no longer active work for the delivery staff page.
+    isTerminal: delivery
+      ? deliveryService.isTerminal(deliveryStatus)
+      : ['COMPLETED', 'FAILED', 'CANCELLED'].includes(status),
+    isOpen: delivery
+      ? !deliveryService.isTerminal(deliveryStatus)
+      : !['COMPLETED', 'FAILED', 'CANCELLED'].includes(status),
     canAssign: deliveryService.isAssignable(deliveryStatus),
     statusHistory: delivery ? (delivery.statusHistory || []) : [],
+    reassignmentFromStatus: delivery ? delivery.reassignmentFromStatus || null : null,
+    assignmentHistory: delivery ? (delivery.assignmentHistory || []) : [],
   };
 }
 
@@ -568,9 +699,46 @@ async function attachDeliveries(orders, select) {
  * `select` is forwarded to attachDeliveries() - see BOARD_ORDER_FIELDS /
  * BOARD_DELIVERY_FIELDS for why the polled endpoints need it.
  */
-async function serializeOrders(orders, select) {
+async function serializeOrders(orders, select, includeIssueSummary = false) {
   const map = await attachDeliveries(orders, select);
-  return orders.map((o) => serializeDelivery(o, map.get(String(o._id)) || null));
+  const serialized = orders.map((o) => serializeDelivery(o, map.get(String(o._id)) || null));
+  if (!includeIssueSummary || !orders.length) return serialized;
+
+  const deliveryIds = [...map.values()].map((delivery) => delivery._id);
+  const openIssues = deliveryIds.length
+    ? await DeliveryIssue.find({
+        delivery: { $in: deliveryIds },
+        status: { $in: ['OPEN', 'IN_PROGRESS'] },
+      })
+        .select('_id delivery issueType description status reportedAt createdAt')
+        .sort({ createdAt: -1 })
+        .lean()
+    : [];
+  const issueByDelivery = new Map();
+  for (const issue of openIssues) {
+    const deliveryId = String(issue.delivery);
+    if (!issueByDelivery.has(deliveryId)) issueByDelivery.set(deliveryId, issue);
+  }
+
+  return serialized.map((row, index) => {
+    const delivery = map.get(String(orders[index]._id));
+    const issue = delivery ? issueByDelivery.get(String(delivery._id)) : null;
+    return {
+      ...row,
+      deliveryOnHold: Boolean(delivery && delivery.onHold),
+      openIssueCount: delivery ? delivery.openIssueCount || 0 : 0,
+      deliveryIssue: issue
+        ? {
+            id: String(issue._id),
+            issueType: issue.issueType,
+            description: issue.description,
+            status: issue.status,
+            reportedAt: issue.reportedAt || issue.createdAt,
+            deliveryOnHold: Boolean(delivery && delivery.onHold),
+          }
+        : null,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +817,7 @@ function customerSafeSummary(summary) {
       at: entry.at,
     }));
   }
+  if ('assignmentHistory' in safe) safe.assignmentHistory = [];
   if ('failureNote' in safe) safe.failureNote = null;
   return safe;
 }
@@ -668,6 +837,74 @@ function broadcastStatus(orderSummary) {
   // Dedicated delivery event so a tracking page can react to the exact step.
   emitSocketEvent(`delivery:${orderSummary.orderId}`, 'delivery:status', customerPayload);
   emitSocketEvent(`order:${orderSummary.orderId}`, 'delivery:status', customerPayload);
+}
+
+async function publishReassignmentRequired({ order, delivery, actor, reason, failureReason, failureNote }) {
+  const outcome = await deliveryService.requireDeliveryReassignment({
+    order,
+    delivery,
+    actor,
+    reason,
+    failureReason,
+    failureNote,
+  });
+  if (!outcome.changed) return { ...outcome, summary: serializeDelivery(order, delivery) };
+
+  const summary = serializeDelivery(outcome.order, outcome.delivery);
+  const event = 'delivery:reassignment_required';
+  broadcastStatus(summary);
+  emitLifecycleEvent(summary, event);
+
+  const previousStaffId = outcome.previousDeliveryPerson;
+  if (previousStaffId) {
+    emitSocketEvent(`delivery:${previousStaffId}`, event, summary);
+    emitSocketEvent(`user:${previousStaffId}`, event, summary);
+    runDetached('Could not notify previous delivery staff about reassignment', () => notifyUser(
+      previousStaffId,
+      'Delivery Reassignment Required',
+      `Order #${order.orderId} needs another delivery staff member. ${reason || ''}`.trim(),
+      'delivery_assigned',
+      order.orderId,
+      STAFF_LINKS.deliveries(order.orderId),
+      { orderType: 'delivery', reassignmentRequired: true, deliveryId: summary.deliveryId }
+    ));
+  }
+
+  runDetached('Could not notify management about delivery reassignment', () => notifyManagement({
+    order: outcome.order,
+    title: 'Delivery Reassignment Required',
+    message: `Order #${order.orderId} needs another delivery staff member.`,
+  }));
+  if (order.userId) {
+    runDetached('Could not notify customer about delivery reassignment', () => notifyUser(
+      order.userId,
+      'Finding Another Delivery Staff Member',
+      `We are finding another delivery staff member for order #${order.orderId}. Your order remains active.`,
+      'status_update',
+      order.orderId,
+      CUSTOMER_LINKS.tracking(order.orderId),
+      { orderType: 'delivery', deliveryStatus: DELIVERY_STATUS.REASSIGNMENT_REQUIRED, deliveryId: summary.deliveryId }
+    ));
+  }
+
+  return { ...outcome, summary };
+}
+
+/**
+ * Mark a courier offline without changing their persisted delivery assignments.
+ * A socket disconnect or logout is not an authorized reassignment; managers can
+ * explicitly reassign a saved active order through the assignment endpoint.
+ */
+async function markCourierUnavailable(userId) {
+  const staffId = String(userId || '');
+  if (!staffId) return 0;
+
+  await User.updateOne({ _id: staffId }, { $set: { isAvailable: false, lastActiveAt: new Date() } });
+  emitSocketEvent('admin', 'delivery:availability', {
+    deliveryStaffId: staffId,
+    isAvailable: false,
+  });
+  return 0;
 }
 
 /**
@@ -770,21 +1007,6 @@ function emitLifecycleEvent(orderSummary, event) {
 function applyDeliveryListStatusFilter(filter, query) {
   const { status, report } = query || {};
 
-  // Every delivery order that still counts as live work. `ACTIVE` is an
-  // explicit alias for this set, so a caller that wants it no longer has to
-  // rely on omitting `status` (which is indistinguishable from a mistake).
-  const activeStatusOr = [
-    {
-      orderStatus: {
-        $in: MY_ACTIVE_STATUSES_UPPER,
-      },
-    },
-    {
-      status: {
-        $in: MY_ACTIVE_STATUSES_LOWER,
-      },
-    },
-  ];
   const requestedStatus = status ? String(status).toUpperCase() : '';
 
   if (report === 'completed') {
@@ -796,14 +1018,11 @@ function applyDeliveryListStatusFilter(filter, query) {
     filter.$or = [{ orderStatus: 'CANCELLED' }, { status: 'cancelled' }];
   } else if (report === 'failed') {
     filter.$or = [{ orderStatus: 'FAILED' }, { status: 'failed' }];
+  } else if (requestedStatus === 'ACTIVE' || !requestedStatus) {
+    applyNotCompletedOrderFilter(filter);
   } else if (requestedStatus && requestedStatus !== 'ALL') {
     filter.$or =
-      requestedStatus === 'ACTIVE'
-        ? activeStatusOr
-        : [{ orderStatus: requestedStatus }, { status: requestedStatus.toLowerCase() }, { status: requestedStatus }];
-  } else if (!requestedStatus) {
-    // No status requested at all: default to the active list, as before.
-    filter.$or = activeStatusOr;
+      [{ orderStatus: requestedStatus }, { status: requestedStatus.toLowerCase() }, { status: requestedStatus }];
   }
 
   return filter;
@@ -852,14 +1071,15 @@ exports.getDeliveryOrders = async (req, res) => {
     // `status` / `report` asked for - see applyDeliveryListStatusFilter().
     applyDeliveryListStatusFilter(filter, req.query);
 
-    const orders = await Order.find(filter)
+    const matchingOrders = await Order.find(filter)
       .populate('deliveryStaffAssigned', 'name phone role')
       .sort({ orderTime: -1 });
+    const orders = await removeClosedDeliveries(matchingOrders);
 
     res.status(HTTP_STATUS.OK).json({
       success: true,
       count: orders.length,
-      orders: await serializeOrders(orders),
+      orders: await serializeOrders(orders, undefined, true),
     });
   } catch (error) {
     console.error('❌ Get Delivery Orders Error:', error);
@@ -877,10 +1097,8 @@ exports.getMyDeliveries = async (req, res) => {
     // Identity comes ONLY from the JWT (req.user.id) - never from the client.
     // Includes PENDING/PREPARING so an assignment appears immediately and the
     // rider can Accept before the kitchen marks the order READY.
-    const orders = await Order.find(myActiveDeliveryFilter(req.user.id, {}))
-      .populate('deliveryStaffAssigned', 'name phone role')
-      .sort({ orderTime: 1 });
-
+    const matchingOrders = await findAssignedActiveOrders(req.user.id);
+    const orders = await removeClosedDeliveries(matchingOrders);
     await deliveryService.touchCourier(req.user.id);
 
     // Diagnostics. "My Active Deliveries is empty" has three very different
@@ -895,7 +1113,7 @@ exports.getMyDeliveries = async (req, res) => {
     res.status(HTTP_STATUS.OK).json({
       success: true,
       count: orders.length,
-      orders: await serializeOrders(orders),
+      orders: await serializeOrders(orders, undefined, true),
     });
   } catch (error) {
     console.error('❌ Get My Deliveries Error:', error);
@@ -1027,7 +1245,7 @@ exports.getAvailableDeliveries = async (req, res) => {
         droppedAlreadyAccepted: dropped.alreadyAccepted,
         droppedAlreadyClosed: dropped.alreadyClosed,
       },
-      orders: await serializeOrders(claimable),
+      orders: await serializeOrders(claimable, undefined, true),
     });
   } catch (error) {
     console.error('❌ Get Available Deliveries Error:', error);
@@ -1068,6 +1286,8 @@ exports.getAvailableDeliveries = async (req, res) => {
  * Ownership is STILL enforced against the JWT: a courier never receives another
  * rider's in-progress run (their customer data stays private), they only see the
  * shared claimable board. Management gets the full cafeteria queue as `assigned`.
+ * Active staff rows include an open-issue summary so a relief courier sees why
+ * the order moved.
  *
  * @query status=ACTIVE|ALL   Default ACTIVE (what Active Deliveries renders).
  */
@@ -1102,15 +1322,18 @@ exports.getDeliveryBoard = async (req, res) => {
       delete mineFilter.deliveryStaffAssigned;
       mineFilter.orderType = 'delivery';
       Object.assign(mineFilter, cafeteriaFilter(scope));
-      if (!wantAll) mineFilter.$or = activeOr;
+      if (!wantAll) applyNotCompletedOrderFilter(mineFilter);
     }
 
-    const mine = await leanBoardQuery(
-      Order.find(mineFilter)
-        .populate('deliveryStaffAssigned', 'name phone role')
-        .sort({ orderTime: 1 })
-        .limit(200)
-    );
+    const matchingMine = isCourier && !wantAll
+      ? await findAssignedActiveOrders(req.user.id, { projection: BOARD_ORDER_FIELDS })
+      : await leanBoardQuery(
+          Order.find(mineFilter)
+            .populate('deliveryStaffAssigned', 'name phone role')
+            .sort({ orderTime: 1 })
+            .limit(200)
+        );
+    const mine = await removeClosedDeliveries(matchingMine);
 
     // ---- half 2: the shared board ---------------------------------------------
     // Kitchen-ready work ANY eligible rider of this cafeteria can see, whether
@@ -1141,16 +1364,37 @@ exports.getDeliveryBoard = async (req, res) => {
     const sharedFilter = {
       orderType: 'delivery',
       ...cafeteriaFilter(scope),
-      $or: wantAll
-        ? activeOr
-        : READY_STATES,
+      $or: READY_STATES,
     };
-    const shared = await leanBoardQuery(
+    applyNotCompletedOrderFilter(sharedFilter);
+    let shared = await leanBoardQuery(
       Order.find(sharedFilter)
         .populate('deliveryStaffAssigned', 'name phone role')
         .sort({ orderTime: 1 })
         .limit(100)
     );
+    if (isCourier && !wantAll) {
+      const requiredDeliveries = await Delivery.find({
+        status: DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+        ...(scope.cafeteriaId ? { cafeteriaId: scope.cafeteriaId } : {}),
+      }).select('order').lean();
+      const requiredOrderIds = requiredDeliveries.map((row) => row.order);
+      if (requiredOrderIds.length) {
+        const requiredOrders = await leanBoardQuery(
+          Order.find({
+            _id: { $in: requiredOrderIds },
+            orderType: 'delivery',
+            deliveryStaffAssigned: null,
+            ...cafeteriaFilter(scope),
+          })
+            .populate('deliveryStaffAssigned', 'name phone role')
+            .sort({ orderTime: 1 })
+            .limit(100)
+        );
+        const sharedIds = new Set(shared.map((order) => String(order._id)));
+        shared = shared.concat(requiredOrders.filter((order) => !sharedIds.has(String(order._id))));
+      }
+    }
 
     const sharedDeliveries = shared.length
       ? await Delivery.find({ order: { $in: shared.map((o) => o._id) } })
@@ -1171,7 +1415,7 @@ exports.getDeliveryBoard = async (req, res) => {
 
       const dState = deliveryService.normalizeStatus(delivery.status);
       // Terminal: closed out, nothing for anyone to do.
-      if (deliveryService.isTerminal(dState)) {
+      if (dState === DELIVERY_STATUS.COMPLETED) {
         dropped.terminal++;
         return false;
       }
@@ -1199,8 +1443,8 @@ exports.getDeliveryBoard = async (req, res) => {
     claimable.sort(sortNewestFirst);
 
     const [assignedOut, availableOut] = await Promise.all([
-      serializeOrders(mine, BOARD_DELIVERY_FIELDS),
-      serializeOrders(claimable, BOARD_DELIVERY_FIELDS),
+      serializeOrders(mine, BOARD_DELIVERY_FIELDS, true),
+      serializeOrders(claimable, BOARD_DELIVERY_FIELDS, true),
     ]);
 
     console.log(
@@ -1241,17 +1485,19 @@ exports.getDeliveryBoard = async (req, res) => {
  */
 exports.getMyDeliveryHistory = async (req, res) => {
   try {
-    // Terminal states ONLY. DELIVERED is intentionally excluded: it is still on
-    // the courier's active list until they complete it, so including it here
-    // would show the same delivery in both lists at once.
+    // Delivered and terminal states belong to history, never Active Deliveries.
     // Optional narrow to a single terminal outcome (?status=completed). The
     // courier "Past Deliveries" view needs COMPLETED on its own so that a run of
     // failed/cancelled rows cannot push real completions past the limit below.
     const wanted = String(req.query?.status || '').trim().toUpperCase();
     const terminalOr =
-      wanted === 'COMPLETED'
+      wanted === 'DELIVERED'
+        ? [{ orderStatus: 'DELIVERED' }, { status: 'delivered' }]
+        : wanted === 'COMPLETED'
         ? [{ orderStatus: 'COMPLETED' }, { status: 'Completed' }, { status: 'completed' }]
         : [
+            { orderStatus: 'DELIVERED' },
+            { status: 'delivered' },
             { orderStatus: { $in: FINAL_STATUSES_UPPER } },
             { status: { $in: FINAL_STATUSES_LOWER } },
           ];
@@ -1370,7 +1616,13 @@ exports.getActiveDeliveries = async (req, res) => {
 
     let filter;
     if (mine) {
-      filter = myActiveDeliveryFilter(req.user.id, {});
+      const matchingOrders = await findAssignedActiveOrders(req.user.id);
+      const orders = await removeClosedDeliveries(matchingOrders);
+      return res.status(HTTP_STATUS.OK).json({
+        success: true,
+        count: orders.length,
+        orders: await serializeOrders(orders),
+      });
     } else {
       let scope;
       try {
@@ -1383,14 +1635,12 @@ exports.getActiveDeliveries = async (req, res) => {
       filter = { orderType: 'delivery', ...cafeteriaFilter(scope) };
     }
 
-    filter.$or = [
-      { orderStatus: { $in: MY_ACTIVE_STATUSES_UPPER } },
-      { status: { $in: MY_ACTIVE_STATUSES_LOWER } },
-    ];
+    applyNotCompletedOrderFilter(filter);
 
-    const orders = await Order.find(filter)
+    const matchingOrders = await Order.find(filter)
       .populate('deliveryStaffAssigned', 'name phone role')
       .sort({ orderTime: 1 });
+    const orders = await removeClosedDeliveries(matchingOrders);
 
     res.status(HTTP_STATUS.OK).json({
       success: true,
@@ -1419,10 +1669,15 @@ exports.getDeliveryHistory = async (req, res) => {
     const requested = String(req.query.status || 'all').toLowerCase();
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
 
-    // "delivered" here means FINISHED: only the terminal states. A delivery that
-    // is merely DELIVERED is still open work on the courier's active list.
+    // Successful handovers and terminal outcomes belong in Delivery History.
     const terminalClauses = {
-      delivered: [{ orderStatus: 'COMPLETED' }, { status: 'Completed' }, { status: 'completed' }],
+      delivered: [
+        { orderStatus: 'DELIVERED' },
+        { status: 'delivered' },
+        { orderStatus: 'COMPLETED' },
+        { status: 'Completed' },
+        { status: 'completed' },
+      ],
       failed: [{ orderStatus: 'FAILED' }, { status: 'failed' }],
       cancelled: [{ orderStatus: 'CANCELLED' }, { status: 'cancelled' }],
     };
@@ -1526,7 +1781,9 @@ exports.createDelivery = async (req, res) => {
         .json({ success: false, error: 'This order is not a delivery order' });
     }
 
-    await order.populate('deliveryStaffAssigned', 'name phone role');
+    if (!order.populated('deliveryStaffAssigned')) {
+      await order.populate('deliveryStaffAssigned', 'name phone role');
+    }
     const summary = serializeDelivery(order, delivery);
 
     emitSocketEvent('delivery', 'delivery:new', summary);
@@ -1559,7 +1816,7 @@ exports.createDelivery = async (req, res) => {
  * The manager route (`PATCH /deliveries/:id/assign`), the delivery-issue
  * reassignment path and the kitchen's auto-dispatch all funnel through this one
  * function, so a rider picked by the kitchen behaves exactly like a rider a
- * manager clicked: same guards (role, active, cafeteria, capacity, assignable
+ * manager clicked: same guards (role, active, cafeteria, assignable
  * state), same writes, same state-machine move, same audit row and the same
  * rider/customer/management notifications.
  *
@@ -1619,32 +1876,13 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
 
     const isReassign = Boolean(previousStaffId) && previousStaffId !== String(staff._id);
 
-    // Capacity guard: warn-free hard stop only when the courier is already at
-    // the configured limit, so a manager cannot silently overbook a rider.
-    const settings = await getSettingsMap();
-    const maxActive = Number(settings.delivery_max_active_per_staff) || 0;
-    if (maxActive > 0 && !isReassign) {
-      const activeCount = await Order.countDocuments({
-        orderType: 'delivery',
-        deliveryStaffAssigned: staff._id,
-        $or: [
-          { orderStatus: { $in: MY_ACTIVE_STATUSES_UPPER } },
-          { status: { $in: MY_ACTIVE_STATUSES_LOWER } },
-        ],
-      });
-      if (activeCount >= maxActive) {
-        return {
-          ok: false,
-          statusCode: HTTP_STATUS.CONFLICT,
-          error: `${staff.name} already has ${activeCount} active deliveries (limit ${maxActive}). Reassign or wait first.`,
-        };
-      }
-    }
-
     // Assignment is only legal while a courier can still be attached, or when
-    // reviving a failed delivery (retry). A reassignment always applies because
-    // the rider changes and the previous one is being released.
-    const retryable = delivery.status === DELIVERY_STATUS.FAILED;
+    // recovering a failed/reassignment-required delivery.
+    const originalStatus = delivery.status;
+    const retryable = [
+      DELIVERY_STATUS.FAILED,
+      DELIVERY_STATUS.REASSIGNMENT_REQUIRED,
+    ].includes(normalizeStatus(originalStatus));
     if (!isReassign && !retryable && !deliveryService.isAssignable(delivery.status)) {
       return {
         ok: false,
@@ -1653,41 +1891,142 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
       };
     }
 
-    // A retry (reassigning a FAILED delivery) is tracked separately from a
-    // plain handoff, and it clears the failure that ended the previous attempt.
-    const isRetry = delivery.status === DELIVERY_STATUS.FAILED;
+    // A retry or reassignment-required handoff is tracked separately from a
+    // plain first assignment.
+    const isRetry = retryable;
     const isSameCourier = previousStaffId === String(staff._id);
-
-    delivery.deliveryPerson = staff._id;
-    delivery.assignedAt = new Date();
-    delivery.assignedBy = actor && actor.id ? actor.id : null;
-    delivery.acceptanceStatus = 'PENDING_ACCEPTANCE';
-    delivery.declineReason = null;
-    if (isRetry) {
-      delivery.retryCount = (delivery.retryCount || 0) + 1;
-      delivery.lastRetryAt = new Date();
-      delivery.failureReason = null;
-      delivery.failureNote = null;
-      delivery.failedAt = null;
+    const now = new Date();
+    const restoredStatus = normalizeStatus(originalStatus) === DELIVERY_STATUS.REASSIGNMENT_REQUIRED
+      ? normalizeStatus(delivery.reassignmentFromStatus) || DELIVERY_STATUS.ASSIGNED
+      : originalStatus;
+    const orderStaffBefore = assignedStaffId(order) || null;
+    const nextDeliveryStatus = normalizeStatus(originalStatus) === DELIVERY_STATUS.REASSIGNMENT_REQUIRED
+      ? restoredStatus
+      : originalStatus;
+    const previousAssignment = {
+      deliveryPerson: delivery.deliveryPerson || null,
+      assignedAt: delivery.assignedAt || null,
+      assignedBy: delivery.assignedBy || null,
+      acceptanceStatus: delivery.acceptanceStatus,
+      declineReason: delivery.declineReason || null,
+      reassignmentFromStatus: delivery.reassignmentFromStatus || null,
+      retryCount: delivery.retryCount || 0,
+      lastRetryAt: delivery.lastRetryAt || null,
+    };
+    const assignmentReason = String(reason || (isRetry
+      ? `Delivery reassigned to ${staff.name}`
+      : `Delivery staff assigned: ${staff.name}`)).slice(0, 300);
+    const assignedDelivery = await Delivery.findOneAndUpdate(
+      {
+        _id: delivery._id,
+        status: originalStatus,
+        deliveryPerson: delivery.deliveryPerson || null,
+      },
+      {
+        $set: {
+          status: nextDeliveryStatus,
+          deliveryPerson: staff._id,
+          assignedAt: now,
+          assignedBy: actor && actor.id ? actor.id : null,
+          acceptanceStatus: 'PENDING_ACCEPTANCE',
+          declineReason: null,
+          reassignmentFromStatus: null,
+          retryCount: isRetry ? (delivery.retryCount || 0) + 1 : delivery.retryCount || 0,
+          lastRetryAt: isRetry ? now : delivery.lastRetryAt || null,
+        },
+        $push: {
+          assignmentHistory: {
+            previousDeliveryPerson: delivery.deliveryPerson || null,
+            deliveryPerson: staff._id,
+            changedBy: actor && actor.id ? actor.id : null,
+            reason: assignmentReason,
+            changedAt: now,
+          },
+          ...(nextDeliveryStatus !== originalStatus
+            ? { statusHistory: { status: nextDeliveryStatus, at: now, by: actor?.id || null, note: assignmentReason } }
+            : {}),
+        },
+      },
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!assignedDelivery) {
+      return {
+        ok: false,
+        statusCode: HTTP_STATUS.CONFLICT,
+        error: 'This delivery was assigned by another request. Refresh and try again.',
+      };
     }
-    await delivery.save();
+    delivery = assignedDelivery;
 
-    order.deliveryStaffAssigned = staff._id;
-    order.delivery = delivery._id;
-    order.deliveryAssignedAt = delivery.assignedAt;
-    order.deliveryAcceptanceStatus = 'PENDING_ACCEPTANCE';
-    order.deliveryAcceptedAt = null;
-    order.deliveryAcceptedBy = null;
-    order.deliveryFailureReason = null;
-    await order.save();
-    await order.populate('deliveryStaffAssigned', 'name phone role');
+    const orderAssignment = {
+      deliveryStaffAssigned: staff._id,
+      delivery: delivery._id,
+      deliveryAssignedAt: now,
+      deliveryAcceptanceStatus: 'PENDING_ACCEPTANCE',
+      deliveryAcceptedAt: null,
+      deliveryAcceptedBy: null,
+      deliveryFailureReason: null,
+    };
+    if (normalizeStatus(originalStatus) === DELIVERY_STATUS.FAILED) {
+      if (delivery.outForDeliveryAt) {
+        orderAssignment.status = 'out_for_delivery';
+        orderAssignment.orderStatus = 'OUT_FOR_DELIVERY';
+      } else if (delivery.pickedUpAt) {
+        orderAssignment.status = 'picked_up';
+        orderAssignment.orderStatus = 'PICKED_UP';
+      } else {
+        orderAssignment.status = 'ready_for_delivery';
+        orderAssignment.orderStatus = 'READY_FOR_DELIVERY';
+      }
+    }
+    const assignedOrder = await Order.findOneAndUpdate(
+      { _id: order._id, deliveryStaffAssigned: orderStaffBefore },
+      { $set: orderAssignment },
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!assignedOrder) {
+      const rollback = await Delivery.updateOne(
+        {
+          _id: delivery._id,
+          status: nextDeliveryStatus,
+          deliveryPerson: staff._id,
+          assignmentHistory: { $elemMatch: { changedAt: now, deliveryPerson: staff._id } },
+        },
+        {
+          $set: {
+            status: originalStatus,
+            ...previousAssignment,
+          },
+          $pull: {
+            assignmentHistory: { changedAt: now, deliveryPerson: staff._id },
+            ...(nextDeliveryStatus !== originalStatus ? { statusHistory: { status: nextDeliveryStatus, at: now } } : {}),
+          },
+        }
+      );
+      if (rollback.modifiedCount !== 1) {
+        console.error(`Could not roll back delivery ${delivery._id} after its order assignment changed concurrently`);
+      }
+      return {
+        ok: false,
+        statusCode: HTTP_STATUS.CONFLICT,
+        error: 'The order assignment changed concurrently. Refresh and try again.',
+      };
+    }
+    order = assignedOrder;
+    if (!order.populated('deliveryStaffAssigned')) {
+      await order.populate('deliveryStaffAssigned', 'name phone role');
+    }
 
     // Update delivery staff availability: new staff becomes unavailable,
     // previous staff (on reassignment) becomes available again.
     if (isReassign && previousStaff) {
-      await User.updateOne({ _id: previousStaff._id }, { isAvailable: true });
+      runDetached('Could not restore previous delivery staff availability', () =>
+        User.updateOne({ _id: previousStaff._id }, { isAvailable: true })
+      );
     }
-    await User.updateOne({ _id: staff._id }, { isAvailable: false });
+    runDetached('Could not update delivery staff availability', () =>
+      User.updateOne({ _id: staff._id }, { isAvailable: false })
+    );
 
     // Move the state machine. A fresh assignment or a retry goes to ASSIGNED.
     // A reassignment of a delivery that is already physically moving keeps its
@@ -1698,6 +2037,7 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
     ) {
       await deliveryService.applyDeliveryStatus({
         delivery,
+        order,
         status: DELIVERY_STATUS.ASSIGNED,
         actor,
         reason: reason || (isRetry
@@ -1707,7 +2047,9 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
       });
     }
 
-    await order.populate('deliveryStaffAssigned', 'name phone role');
+    if (!order.populated('deliveryStaffAssigned')) {
+      await order.populate('deliveryStaffAssigned', 'name phone role');
+    }
     const summary = serializeDelivery(order, delivery);
 
     const assignmentLabel = isRetry
@@ -1716,15 +2058,28 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
         ? `Delivery staff reassigned: ${previousStaff ? previousStaff.name : 'unassigned'} -> ${staff.name}`
         : `Delivery staff assigned: ${staff.name}`;
 
-    await OrderStatusHistory.create({
-      orderId: order._id,
-      previousStatus: effectiveStatus(order, delivery),
-      newStatus: effectiveStatus(order, delivery),
-      changedBy: actor && actor.id ? actor.id : null,
-      reason: assignmentLabel,
-    });
+    // The assignment is persisted on both Order and Delivery at this point.
+    // Publish it before secondary logging/notification work so a slow/failing
+    // notifier can neither delay nor suppress the rider's dashboard update.
+    broadcastStatus(summary);
+    const assignedEvent = isRetry ? 'delivery:retried' : 'delivery:assigned';
+    emitSocketEvent('delivery', assignedEvent, summary);
+    emitSocketEvent('admin', assignedEvent, summary);
+    emitSocketEvent(`user:${staff._id}`, assignedEvent, summary);
+    // The new courier needs the route details, which a status summary omits.
+    broadcastDispatch(delivery);
 
-    await logAction({
+    runDetached('Could not record delivery assignment history', () =>
+      OrderStatusHistory.create({
+        orderId: order._id,
+        previousStatus: effectiveStatus(order, delivery),
+        newStatus: effectiveStatus(order, delivery),
+        changedBy: actor && actor.id ? actor.id : null,
+        reason: assignmentLabel,
+      })
+    );
+
+    runDetached('Could not log delivery assignment', () => logAction({
       // logAction reads the actor (+ip) off `req`; the kitchen has no manager
       // request object of its own, so a bare { user } wrapper is enough here.
       req: { user: actor || {} },
@@ -1739,12 +2094,12 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
         retryCount: delivery.retryCount,
         source,
       },
-    });
+    }));
 
     // --- Notifications -------------------------------------------------
     // New courier: a new delivery / reassignment / retry notification.
     // The link deep-links to their queue, already scrolled to this order.
-    await notifyUser(
+    runDetached('Could not notify assigned delivery staff', () => notifyUser(
       staff._id,
       isRetry ? 'Delivery Retry Assigned' : isReassign ? 'Delivery Reassigned to You' : 'Delivery Assigned!',
       isRetry
@@ -1759,11 +2114,11 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
       // Notifications page can offer a real "Assignments" filter. `deliveryId`
       // lets the panel deep-link straight to the delivery record.
       { orderType: 'delivery', assignment: true, reassigned: isReassign, retry: isRetry, deliveryId: summary.deliveryId }
-    );
+    ));
 
     // Previous courier: they no longer own this delivery.
     if (previousStaffId && !isSameCourier) {
-      await notifyUser(
+      runDetached('Could not notify previous delivery staff', () => notifyUser(
         previousStaffId,
         isRetry ? 'Delivery Retry Reassigned' : 'Delivery Reassigned',
         isRetry
@@ -1773,7 +2128,7 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
         order.orderId,
         STAFF_LINKS.deliveries(),
         { orderType: 'delivery', assignment: true, unassigned: true, deliveryId: summary.deliveryId }
-      );
+      ));
       emitSocketEvent(`user:${previousStaffId}`, 'delivery:unassigned', {
         orderId: order.orderId,
         deliveryId: summary.deliveryId,
@@ -1783,7 +2138,7 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
 
     // Customer: a rider is on the way to their order.
     if (order.userId) {
-      await notifyUser(
+      runDetached('Could not notify customer about delivery assignment', () => notifyUser(
         order.userId,
         isRetry ? 'Delivery Retried' : isReassign ? 'Delivery Rider Updated' : 'Delivery Rider Assigned',
         isRetry
@@ -1795,17 +2150,8 @@ async function assignStaffToDelivery({ order, delivery, staff, actor, reason = n
         order.orderId,
         CUSTOMER_LINKS.tracking(order.orderId),
         { orderType: 'delivery', courierName: staff.name, deliveryId: summary.deliveryId }
-      );
+      ));
     }
-
-    // --- Realtime ------------------------------------------------------
-    broadcastStatus(summary);
-    const assignedEvent = isRetry ? 'delivery:retried' : 'delivery:assigned';
-    emitSocketEvent('delivery', assignedEvent, summary);
-    emitSocketEvent('admin', assignedEvent, summary);
-    emitSocketEvent(`user:${staff._id}`, assignedEvent, summary);
-    // The new courier needs the route details, which a status summary omits.
-    broadcastDispatch(delivery);
 
     return {
       ok: true,
@@ -1886,9 +2232,8 @@ async function assignCourier(req, res, payload) {
  *   4. longest-standing account (fairness between otherwise equal riders).
  *
  * The whole list is returned, not just the head: the caller walks it and the
- * first candidate that passes every guard in assignStaffToDelivery() (capacity
- * being the usual one) gets the job, so one full rider never parks an order
- * nobody owns while idle riders sit next to them.
+ * first candidate that passes every guard in assignStaffToDelivery() gets the
+ * job; active counts only rank candidates and never block assignment.
  *
  * @returns {Promise<import('mongoose').Document[]>} ranked candidates (may be empty)
  */
@@ -1906,21 +2251,6 @@ async function pickFreeRiders({ order }) {
   const candidates = await User.find(filter).select('_id name role status isActive cafeteriaId isAvailable createdAt');
   if (!candidates.length) return [];
 
-  const loadOf = async (userId) => {
-    try {
-      return await Order.countDocuments({
-        orderType: 'delivery',
-        deliveryStaffAssigned: userId,
-        $or: [
-          { orderStatus: { $in: MY_ACTIVE_STATUSES_UPPER } },
-          { status: { $in: MY_ACTIVE_STATUSES_LOWER } },
-        ],
-      });
-    } catch (e) {
-      return 0;
-    }
-  };
-
   const orderCaf = orderCafeteriaId;
   const scored = [];
   for (const rider of candidates) {
@@ -1931,7 +2261,7 @@ async function pickFreeRiders({ order }) {
       rider,
       sameCafeteria,
       online: rider.isAvailable !== false,
-      active: await loadOf(rider._id),
+      active: await countActiveDeliveriesForStaff(rider._id),
     });
   }
 
@@ -1964,18 +2294,8 @@ exports.claimDelivery = async (req, res) => {
     if (order.orderType !== 'delivery') {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({ success: false, error: 'Order is not a delivery order' });
     }
-    // Is this delivery already OWNED, or only auto-dispatched and unaccepted?
-    //
-    // `deliveryStaffAssigned` / `deliveryPerson` is set within milliseconds of
-    // the kitchen tapping "Send to Delivery" (auto-dispatch picks the least busy
-    // rider). Treating that as "already assigned" made Claim Delivery return 409
-    // for exactly the orders the shared board advertises as claimable - the two
-    // endpoints disagreed, and the button on the card could never work.
-    //
-    // Ownership is decided by ACCEPTANCE. Until the attached rider accepts, the
-    // job is still up for grabs by any eligible rider of the cafeteria, and the
-    // first claim wins (assignStaffToDelivery handles the race: it re-reads and
-    // guards, and two simultaneous claims cannot both win).
+    // Claiming reserves the row with one conditional write below. An
+    // auto-dispatched, unaccepted rider is not the owner until acceptance.
     const currentOwnerId = assignedStaffId(order) || deliveryStaffId(delivery);
     const deliveryStateNow = deliveryService.normalizeStatus(delivery.status);
     const ACCEPTED_OR_LATER = [
@@ -2012,53 +2332,179 @@ exports.claimDelivery = async (req, res) => {
       });
     }
 
-    // Not accepted yet: fall through and let this courier claim it, even if
-    // auto-dispatch had pre-attached somebody else.
-    if (currentOwnerId === String(req.user.id)) {
-      // Already pointed at us but never accepted - just accept it.
-      await deliveryService.applyDeliveryStatus({
-        delivery,
-        status: DELIVERY_STATUS.ACCEPTED,
-        actor: req.user,
-        reason: 'Delivery staff claimed and accepted this delivery',
-        allowTerminal: true,
+    if (!['REQUESTED', 'ASSIGNED'].includes(deliveryStateNow)) {
+      return res.status(HTTP_STATUS.CONFLICT).json({
+        success: false,
+        error: `This delivery cannot be claimed while it is ${humanize(deliveryStateNow).toLowerCase()}`,
       });
-      await order.populate('deliveryStaffAssigned', 'name phone role');
-      const summary = serializeDelivery(order, delivery);
-      emitLifecycleEvent(summary, 'delivery:accepted');
-      broadcastStatus(summary);
-      return res.status(HTTP_STATUS.OK).json({
-        success: true,
-        message: `Order #${order.orderId} claimed`,
-        order: summary,
-        delivery: summary,
+    }
+    if (!isKitchenReady(order)) {
+      return res.status(HTTP_STATUS.CONFLICT).json({
+        success: false,
+        error: 'This order is not ready to be claimed yet.',
+        code: 'ORDER_NOT_READY',
       });
     }
 
-    const staff = await User.findById(req.user.id);
-    if (!staff) {
+    const staff = await User.findById(req.user.id).select('_id name phone role status isActive cafeteriaId');
+    if (!staff || normalizeRole(staff.role) !== 'delivery' || staff.status !== 'ACTIVE' || staff.isActive === false) {
       return res.status(HTTP_STATUS.NOT_FOUND).json({ success: false, error: 'Delivery staff not found' });
     }
-
-    const outcome = await assignStaffToDelivery({ order, delivery, staff, actor: req.user, source: 'courier_claim' });
-    if (!outcome.ok) {
-      return res.status(outcome.statusCode || HTTP_STATUS.BAD_REQUEST).json({ success: false, error: outcome.error });
+    const orderCafeteriaId = order.cafeteriaId ? String(order.cafeteriaId) : null;
+    const staffCafeteriaId = staff.cafeteriaId ? String(staff.cafeteriaId) : null;
+    if (orderCafeteriaId && staffCafeteriaId && orderCafeteriaId !== staffCafeteriaId) {
+      return res.status(HTTP_STATUS.FORBIDDEN).json({
+        success: false,
+        error: 'Delivery staff and order must belong to the same cafeteria',
+      });
     }
 
-    await deliveryService.applyDeliveryStatus({
-      delivery,
+    const now = new Date();
+    const originalStatus = delivery.status;
+    const originalAcceptance = delivery.acceptanceStatus;
+    const originalAssignedAt = delivery.assignedAt;
+    const originalAssignedBy = delivery.assignedBy;
+    const originalAcceptedAt = delivery.acceptedAt;
+    const originalDeliveryPerson = delivery.deliveryPerson || null;
+    const historyRows = [];
+    if (deliveryStateNow === DELIVERY_STATUS.REQUESTED) {
+      historyRows.push({
+        status: DELIVERY_STATUS.ASSIGNED,
+        at: now,
+        by: req.user.id,
+        note: 'Delivery claimed by assigned delivery staff',
+      });
+    }
+    historyRows.push({
       status: DELIVERY_STATUS.ACCEPTED,
-      actor: req.user,
-      reason: 'Delivery staff claimed and accepted this delivery',
-      allowTerminal: true,
+      at: now,
+      by: req.user.id,
+      note: 'Delivery staff claimed and accepted this delivery',
     });
 
-    await order.populate('deliveryStaffAssigned', 'name phone role');
-    const summary = serializeDelivery(order, delivery);
-    emitLifecycleEvent(summary, 'delivery:accepted');
+    // The expected status, assignment and acceptance values make this a
+    // compare-and-set. Exactly one concurrent rider can change this delivery.
+    const claimedDelivery = await Delivery.findOneAndUpdate(
+      {
+        _id: delivery._id,
+        status: originalStatus,
+        acceptanceStatus: originalAcceptance,
+        deliveryPerson: originalDeliveryPerson,
+      },
+      {
+        $set: {
+          status: DELIVERY_STATUS.ACCEPTED,
+          deliveryPerson: staff._id,
+          assignedAt: now,
+          assignedBy: req.user.id,
+          acceptanceStatus: 'ACCEPTED',
+          acceptedAt: now,
+          declineReason: null,
+        },
+        $push: { statusHistory: { $each: historyRows } },
+      },
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!claimedDelivery) {
+      return res.status(HTTP_STATUS.CONFLICT).json({
+        success: false,
+        error: 'Another delivery staff member has already claimed this delivery.',
+      });
+    }
+
+    try {
+      order.deliveryStaffAssigned = staff._id;
+      order.delivery = claimedDelivery._id;
+      order.deliveryAssignedAt = now;
+      order.deliveryAcceptanceStatus = 'ACCEPTED';
+      order.deliveryAcceptedAt = now;
+      order.deliveryAcceptedBy = staff._id;
+      order.deliveryFailureReason = null;
+      await order.save();
+    } catch (error) {
+      await Delivery.updateOne(
+        { _id: claimedDelivery._id, status: DELIVERY_STATUS.ACCEPTED, deliveryPerson: staff._id, acceptedAt: now },
+        {
+          $set: {
+            status: originalStatus,
+            deliveryPerson: originalDeliveryPerson,
+            assignedAt: originalAssignedAt,
+            assignedBy: originalAssignedBy,
+            acceptanceStatus: originalAcceptance,
+            acceptedAt: originalAcceptedAt,
+          },
+          $pull: { statusHistory: { at: now, by: req.user.id } },
+        }
+      );
+      throw error;
+    }
+
+    const summaryOrder = { ...order.toObject(), deliveryStaffAssigned: staff };
+    const summary = serializeDelivery(summaryOrder, claimedDelivery);
     broadcastStatus(summary);
 
-    res.status(HTTP_STATUS.OK).json({ success: true, message: `Order #${order.orderId} claimed`, order: summary, delivery: summary });
+    // Non-critical work must not hold up the confirmed claim response.
+    void OrderStatusHistory.insertMany(
+      historyRows.map((row) => ({
+        orderId: order._id,
+        previousStatus: row.status === DELIVERY_STATUS.ACCEPTED ? DELIVERY_STATUS.ASSIGNED : deliveryStateNow,
+        newStatus: row.status,
+        changedBy: req.user.id,
+        reason: row.note,
+      }))
+    ).catch((error) => console.warn('Could not record claim status history:', error.message));
+    void logAction({
+      req,
+      action: 'DELIVERY_CLAIMED',
+      entityType: 'Order',
+      entityId: String(order._id),
+      description: `Order #${order.orderId} claimed by ${staff.name}`,
+      result: 'SUCCESS',
+      metadata: { deliveryStaffId: String(staff._id), previousStaffId: currentOwnerId || null },
+    }).catch((error) => console.warn('Could not log delivery claim:', error.message));
+    void User.updateOne({ _id: staff._id }, { isAvailable: false })
+      .catch((error) => console.warn('Could not update delivery staff availability:', error.message));
+    if (currentOwnerId && currentOwnerId !== String(staff._id)) {
+      void User.updateOne({ _id: currentOwnerId }, { isAvailable: true })
+        .catch((error) => console.warn('Could not restore previous courier availability:', error.message));
+      void notifyUser(
+        currentOwnerId,
+        'Delivery Reassigned',
+        `Order #${order.orderId} has been claimed by another delivery person.`,
+        'delivery_assigned',
+        order.orderId,
+        STAFF_LINKS.deliveries(),
+        { orderType: 'delivery', assignment: true, unassigned: true, deliveryId: summary.deliveryId }
+      );
+      emitSocketEvent(`delivery:${currentOwnerId}`, 'delivery:unassigned', {
+        orderId: order.orderId,
+        deliveryId: summary.deliveryId,
+        reason: 'CLAIMED',
+      });
+    }
+    if (order.userId) {
+      void notifyUser(
+        order.userId,
+        'Delivery Accepted',
+        `Your delivery rider accepted order #${order.orderId} and will pick it up shortly.`,
+        'status_update',
+        order.orderId,
+        CUSTOMER_LINKS.tracking(order.orderId),
+        { orderType: 'delivery', courierName: staff.name, deliveryId: summary.deliveryId }
+      );
+    }
+    void notifyManagement({
+      order,
+      title: 'Delivery Claimed',
+      message: `A delivery rider claimed order #${order.orderId}.`,
+    });
+
+    return res.status(HTTP_STATUS.OK).json({
+      success: true,
+      message: `Order #${order.orderId} claimed`,
+      order: summary,
+      delivery: summary,
+    });
   } catch (error) {
     console.error('❌ Claim Delivery Error:', error);
     sendError(res, error, 'Failed to claim delivery');
@@ -2105,31 +2551,41 @@ exports.respondToAssignment = async (req, res) => {
     if (accept) {
       await deliveryService.applyDeliveryStatus({
         delivery,
+        order,
         status: DELIVERY_STATUS.ACCEPTED,
         actor: req.user,
         reason: reason ? `Delivery staff accepted the assignment: ${reason}` : 'Delivery staff accepted the assignment',
         allowTerminal: true,
       });
     } else {
-      delivery.acceptanceStatus = 'DECLINED';
-      delivery.declineReason = reason || 'Declined by delivery staff';
-      delivery.deliveryPerson = null;
-      delivery.assignedAt = null;
-      delivery.assignedBy = null;
-      delivery.status = DELIVERY_STATUS.REQUESTED;
-      await delivery.save();
-      order.deliveryStaffAssigned = null;
-      order.deliveryAcceptanceStatus = 'PENDING_ACCEPTANCE';
-      order.deliveryAssignedAt = null;
-      order.deliveryAcceptedAt = null;
-      order.deliveryAcceptedBy = null;
-      await order.save();
-      await OrderStatusHistory.create({
-        orderId: order._id,
-        previousStatus: effectiveStatus(order, delivery),
-        newStatus: effectiveStatus(order, delivery),
-        changedBy: req.user.id,
-        reason: `Delivery staff declined the assignment${reason ? `: ${reason}` : ''}`,
+      const outcome = await publishReassignmentRequired({
+        order,
+        delivery,
+        actor: req.user,
+        reason: reason
+          ? `Delivery staff declined the assignment: ${reason}`
+          : 'Delivery staff declined the assignment',
+        failureNote: reason || 'Declined by delivery staff',
+      });
+      if (outcome.previousDeliveryPerson) {
+        runDetached('Could not release declined delivery staff availability', () =>
+          User.updateOne({ _id: outcome.previousDeliveryPerson }, { $set: { isAvailable: true } })
+        );
+      }
+      runDetached('Could not log delivery assignment response', () => logAction({
+        req,
+        action: 'DELIVERY_DECLINED',
+        entityType: 'Order',
+        entityId: String(order._id),
+        description: `${req.user.name || req.user.email} declined delivery of order #${order.orderId}`,
+        result: 'SUCCESS',
+        metadata: { reason: reason || null },
+      }));
+      return res.status(HTTP_STATUS.OK).json({
+        success: true,
+        message: `Order #${order.orderId} is awaiting another delivery staff member`,
+        order: outcome.summary,
+        delivery: outcome.summary,
       });
     }
 
@@ -2149,7 +2605,7 @@ exports.respondToAssignment = async (req, res) => {
     if (accept) {
       // Customer: their rider confirmed the run.
       if (order.userId) {
-        await notifyUser(
+        runDetached('Could not notify customer that delivery was accepted', () => notifyUser(
           order.userId,
           'Delivery Accepted',
           `Your delivery rider accepted order #${order.orderId} and will pick it up shortly.`,
@@ -2157,24 +2613,17 @@ exports.respondToAssignment = async (req, res) => {
           order.orderId,
           CUSTOMER_LINKS.tracking(order.orderId),
           { orderType: 'delivery' }
-        );
+        ));
       }
       // Management: a rider accepted.
-      await notifyManagement({
+      runDetached('Could not notify management that delivery was accepted', () => notifyManagement({
         order,
         title: 'Delivery Accepted',
         message: `The delivery rider accepted order #${order.orderId}.`,
-      });
-    } else {
-      // Management: dispatch must know the rider bailed out.
-      await notifyManagement({
-        order,
-        title: 'Delivery Declined',
-        message: `The delivery rider declined order #${order.orderId}. Please reassign it.`,
-      });
+      }));
     }
 
-    await logAction({
+    runDetached('Could not log delivery assignment response', () => logAction({
       req,
       action: accept ? 'DELIVERY_ACCEPTED' : 'DELIVERY_DECLINED',
       entityType: 'Order',
@@ -2182,7 +2631,7 @@ exports.respondToAssignment = async (req, res) => {
       description: `${req.user.name || req.user.email} ${accept ? 'accepted' : 'declined'} delivery of order #${order.orderId}`,
       result: 'SUCCESS',
       metadata: { reason: reason || null },
-    });
+    }));
 
     res.status(HTTP_STATUS.OK).json({
       success: true,
@@ -2300,6 +2749,7 @@ async function moveDelivery({ req, res, target, reason, allowTerminal = false, f
 
   const result = await deliveryService.applyDeliveryStatus({
     delivery,
+    order,
     status: target,
     actor: req.user,
     reason,
@@ -2308,10 +2758,12 @@ async function moveDelivery({ req, res, target, reason, allowTerminal = false, f
     allowTerminal,
   });
 
-  await order.populate('deliveryStaffAssigned', 'name phone role');
+  if (!order.populated('deliveryStaffAssigned')) {
+    await order.populate('deliveryStaffAssigned', 'name phone role');
+  }
   const summary = serializeDelivery(order, result.delivery);
 
-  await logAction({
+  runDetached('Could not log delivery status transition', () => logAction({
     req,
     action: `DELIVERY_${target}`,
     entityType: 'Order',
@@ -2319,7 +2771,7 @@ async function moveDelivery({ req, res, target, reason, allowTerminal = false, f
     description: `Order #${order.orderId}: ${humanize(result.from)} -> ${humanize(target)}`,
     result: 'SUCCESS',
     metadata: { from: result.from, to: target, failure: failure || undefined },
-  });
+  }));
 
   broadcastStatus(summary);
 
@@ -2330,8 +2782,10 @@ async function moveDelivery({ req, res, target, reason, allowTerminal = false, f
   // status endpoint. Emitting it only in the generic handler left the dedicated
   // endpoints - including completion - silently unannounced.
   const eventName = `delivery:${target.toLowerCase()}`;
-  emitSocketEvent('delivery', eventName, summary);
-  emitSocketEvent('admin', eventName, summary);
+  if (target !== DELIVERY_STATUS.COMPLETED) {
+    emitSocketEvent('delivery', eventName, summary);
+    emitSocketEvent('admin', eventName, summary);
+  }
   // Canonical lifecycle aliases the customer tracker and the courier queue
   // listen for: `delivery:started` when the food starts moving,
   // `delivery:completed` when the job closes out. Scoped to the order room
@@ -2528,7 +2982,9 @@ exports.pickUpOrder = async (req, res) => {
       reason: 'Delivery staff picked up the order from the kitchen',
     });
     if (!outcome || res.headersSent) return undefined;
-    await notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.PICKED_UP });
+    runDetached('Could not send pickup notifications', () =>
+      notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.PICKED_UP })
+    );
     return res.status(HTTP_STATUS.OK).json({
       success: true,
       message: `Order #${outcome.order.orderId} picked up. Start delivery when you are on the way.`,
@@ -2556,7 +3012,9 @@ exports.markOutForDelivery = async (req, res) => {
       reason: 'Delivery started',
     });
     if (!outcome || res.headersSent) return undefined;
-    await notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.OUT_FOR_DELIVERY });
+    runDetached('Could not send out-for-delivery notifications', () =>
+      notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.OUT_FOR_DELIVERY })
+    );
     return res.status(HTTP_STATUS.OK).json({
       success: true,
       message: `Order #${outcome.order.orderId} is now out for delivery`,
@@ -2584,7 +3042,9 @@ exports.markArrived = async (req, res) => {
       reason: 'Delivery arrived at customer location',
     });
     if (!outcome || res.headersSent) return undefined;
-    await notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.ARRIVED });
+    runDetached('Could not send arrival notifications', () =>
+      notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.ARRIVED })
+    );
     return res.status(HTTP_STATUS.OK).json({
       success: true,
       message: `Order #${outcome.order.orderId} has arrived at the customer location`,
@@ -2653,6 +3113,7 @@ exports.markDelivered = async (req, res) => {
 
     const result = await deliveryService.markDeliveredWithProof({
       delivery,
+      order,
       actor: req.user,
       proofPhoto: req.body.proofPhoto || null,
       proofNote: req.body.proofNote || null,
@@ -2664,32 +3125,36 @@ exports.markDelivered = async (req, res) => {
     // Restore delivery staff availability after successful delivery
     if (result.delivery && result.delivery.deliveryPerson) {
       try {
-        await User.updateOne({ _id: result.delivery.deliveryPerson }, { isAvailable: true });
+        runDetached('Failed to restore delivery staff availability', () =>
+          User.updateOne({ _id: result.delivery.deliveryPerson }, { isAvailable: true })
+        );
       } catch (err) {
         console.error('Failed to restore delivery staff availability:', err);
       }
     }
 
-    await order.populate('deliveryStaffAssigned', 'name phone role');
-    const summary = serializeDelivery(order, result.delivery);
+    if (!order.populated('deliveryStaffAssigned')) {
+      await order.populate('deliveryStaffAssigned', 'name phone role');
+    }
+    const summary = serializeDelivery(result.order || order, result.delivery);
 
-    // The customer must see "Delivered" turn green the moment the handover is
-    // proven. This endpoint writes the status itself (markDeliveredWithProof)
-    // rather than going through moveDelivery, so it never hit broadcastStatus -
-    // which left the customer's tracking stuck on "Arrived" until they refreshed,
-    // or until the separate Completed step happened to fire.
+    // The proof endpoint persists both milestones and the final status directly,
+    // so publish the authoritative COMPLETED summary to every order tracker.
     broadcastStatus(summary);
-
-    // The stage-specific event, matching what moveDelivery emits for every other
-    // step, so listeners can react to this exact transition.
     emitSocketEvent('delivery', `delivery:${DELIVERY_STATUS.DELIVERED.toLowerCase()}`, summary);
     emitSocketEvent('admin', `delivery:${DELIVERY_STATUS.DELIVERED.toLowerCase()}`, summary);
+    emitLifecycleEvent(summary, 'delivery:completed');
 
-    await notifyStepRecipients({ ...result, target: DELIVERY_STATUS.DELIVERED });
+    runDetached('Could not send delivered and completed notifications', async () =>
+      Promise.all([
+        notifyStepRecipients({ ...result, order: result.order || order, target: DELIVERY_STATUS.DELIVERED }),
+        notifyStepRecipients({ ...result, order: result.order || order, target: DELIVERY_STATUS.COMPLETED }),
+      ])
+    );
 
     return res.status(HTTP_STATUS.OK).json({
       success: true,
-      message: `Order #${order.orderId} marked as delivered`,
+      message: `Order #${order.orderId} delivered and completed`,
       order: summary,
       delivery: summary,
       proof: summary.proof,
@@ -2701,17 +3166,13 @@ exports.markDelivered = async (req, res) => {
 };
 
 /**
- * @desc    Close out a delivered order (the final step)
+ * @desc    Legacy close-out endpoint for deliveries completed before automatic finalization
  * @route   PATCH /api/v1/deliveries/:id/complete
  * @access  Private/Delivery (assigned) + Admin
  * Changes: DELIVERED -> COMPLETED
  *
- * This is the step that finalises the ORDER (orderStatus COMPLETED,
- * completedTime set). It is deliberately separate from /delivered so that:
- *   - the courier still owns the delivery after the handover is proven, and the
- *     active list never drops a delivery the courier has not finished;
- *   - the customer timeline shows "Delivered" and "Completed" as two real,
- *     individually verified moments instead of one compressed jump.
+ * New clients do not call this endpoint. /delivered now finalizes the order
+ * immediately after proof is accepted.
  *
  * Ownership, role, on-hold and exact-next-transition are all enforced by
  * moveDelivery(); no extra proof is required here because the proof was
@@ -2728,7 +3189,9 @@ exports.markCompleted = async (req, res) => {
       reason: String(req.body.reason || '').slice(0, 300) || 'Delivery completed by the assigned courier',
     });
     if (!outcome || res.headersSent) return undefined;
-    await notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.COMPLETED });
+    runDetached('Could not send completion notifications', () =>
+      notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.COMPLETED })
+    );
     return res.status(HTTP_STATUS.OK).json({
       success: true,
       message: `Order #${outcome.order.orderId} completed`,
@@ -3095,6 +3558,21 @@ function parseFailureReason(raw, { required = false } = {}) {
 }
 
 async function applyDeliveryStatus(req, res, { status, failureReason, failureNote, reason }) {
+  if (status === DELIVERY_STATUS.FAILED) {
+    const outcome = await requestReassignment(req, res, {
+      reason: reason || `Delivery failed: ${failureReason || 'OTHER'}`,
+      failureReason: failureReason || 'OTHER',
+      failureNote,
+    });
+    if (!outcome || res.headersSent) return undefined;
+    return res.status(HTTP_STATUS.OK).json({
+      success: true,
+      message: `Order #${outcome.order.orderId} is awaiting another delivery staff member`,
+      order: outcome.summary,
+      delivery: outcome.summary,
+    });
+  }
+
   const failure =
     status === DELIVERY_STATUS.FAILED
       ? { reason: failureReason || 'OTHER', note: String(failureNote || '').slice(0, 300) }
@@ -3109,7 +3587,9 @@ async function applyDeliveryStatus(req, res, { status, failureReason, failureNot
   });
   if (!outcome || res.headersSent) return undefined;
 
-  await notifyStepRecipients({ ...outcome, target: status, failure });
+  runDetached('Could not send delivery status notifications', () =>
+    notifyStepRecipients({ ...outcome, target: status, failure })
+  );
 
   return res.status(HTTP_STATUS.OK).json({
     success: true,
@@ -3117,6 +3597,44 @@ async function applyDeliveryStatus(req, res, { status, failureReason, failureNot
     order: outcome.summary,
     delivery: outcome.summary,
   });
+}
+
+async function requestReassignment(req, res, { reason, failureReason = null, failureNote = null }) {
+  const role = normalizeRole(req.user?.role);
+  const { order, delivery } = await resolveDeliveryPair(req.params.id);
+  if (!order || !delivery) {
+    res.status(HTTP_STATUS.NOT_FOUND).json({ success: false, error: 'Delivery not found' });
+    return null;
+  }
+  if (order.orderType !== 'delivery') {
+    res.status(HTTP_STATUS.BAD_REQUEST).json({ success: false, error: 'Order is not a delivery order' });
+    return null;
+  }
+
+  const assignedTo = deliveryStaffId(delivery) || assignedStaffId(order);
+  if (role === 'delivery' && assignedTo !== String(req.user.id)) {
+    res.status(HTTP_STATUS.FORBIDDEN).json({ success: false, error: 'This order is not assigned to you' });
+    return null;
+  }
+  if (role !== 'delivery' && !isManagerActor(role)) {
+    res.status(HTTP_STATUS.FORBIDDEN).json({ success: false, error: 'You cannot request delivery reassignment' });
+    return null;
+  }
+
+  const outcome = await publishReassignmentRequired({
+    order,
+    delivery,
+    actor: req.user,
+    reason: String(reason || 'Delivery staff cannot complete this delivery').slice(0, 300),
+    failureReason,
+    failureNote,
+  });
+  if (outcome.previousDeliveryPerson && !/^offline\b/i.test(String(reason || ''))) {
+    runDetached('Could not release failed delivery staff availability', () =>
+      User.updateOne({ _id: outcome.previousDeliveryPerson }, { $set: { isAvailable: true } })
+    );
+  }
+  return outcome;
 }
 
 /**
@@ -3135,6 +3653,19 @@ exports.updateDeliveryStatus = async (req, res) => {
       return res
         .status(HTTP_STATUS.BAD_REQUEST)
         .json({ success: false, error: `Unknown delivery status "${req.body.status}"` });
+    }
+    if (requested === DELIVERY_STATUS.REASSIGNMENT_REQUIRED) {
+      return res.status(HTTP_STATUS.BAD_REQUEST).json({
+        success: false,
+        error: 'Delivery reassignment must be requested through the failure or availability workflow',
+      });
+    }
+    if (requested === DELIVERY_STATUS.DELIVERED) {
+      return res.status(HTTP_STATUS.BAD_REQUEST).json({
+        success: false,
+        error: 'Use the delivered endpoint so proof can be verified before the order is completed',
+        code: 'PROOF_REQUIRED',
+      });
     }
 
     const { failure, error: reasonError } = parseFailureReason(
@@ -3274,7 +3805,9 @@ exports.cancelDelivery = async (req, res) => {
     order.cancellationStatus = 'approved';
     await order.save();
 
-    await notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.CANCELLED });
+    runDetached('Could not send cancellation notifications', () =>
+      notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.CANCELLED })
+    );
 
     emitSocketEvent('delivery', 'delivery:cancelled', outcome.summary);
     emitSocketEvent('admin', 'delivery:cancelled', outcome.summary);
@@ -3305,7 +3838,7 @@ exports.cancelDelivery = async (req, res) => {
  *
  * Used by the Delivery Issue flow ("hand this order to someone else"). Delegates
  * to `assignCourier()` so the cafeteria isolation check, the ACTIVE-staff check,
- * the capacity guard, the state-machine handling for an in-flight delivery, the
+ * the state-machine handling for an in-flight delivery, the
  * order fields, the notifications to the new/previous courier and the customer,
  * the audit trail and the realtime events are all exactly the normal ones. A
  * reassignment never rewinds a delivery that is already on the road.
@@ -3425,7 +3958,9 @@ async function cancelDeliveryForIssue({ issue, actor, reason }) {
   order.cancellationStatus = 'approved';
   await order.save();
 
-  await notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.CANCELLED });
+  runDetached('Could not send issue-cancellation notifications', () =>
+    notifyStepRecipients({ ...outcome, target: DELIVERY_STATUS.CANCELLED })
+  );
 
   emitSocketEvent('delivery', 'delivery:cancelled', outcome.summary);
   emitSocketEvent('admin', 'delivery:cancelled', outcome.summary);
@@ -4296,17 +4831,20 @@ exports.setAvailability = async (req, res) => {
         .json({ success: false, error: 'isAvailable must be true or false' });
     }
 
-    await User.updateOne(
-      { _id: req.user.id },
-      { $set: { isAvailable: req.body.isAvailable, lastActiveAt: new Date() } }
-    );
     await deliveryService.touchCourier(req.user.id);
 
-    // Dispatch boards refresh the rider list immediately.
-    emitSocketEvent('admin', 'delivery:availability', {
-      deliveryStaffId: String(req.user.id),
-      isAvailable: req.body.isAvailable,
-    });
+    if (req.body.isAvailable) {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $set: { isAvailable: true, lastActiveAt: new Date() } }
+      );
+      emitSocketEvent('admin', 'delivery:availability', {
+        deliveryStaffId: String(req.user.id),
+        isAvailable: true,
+      });
+    } else {
+      await markCourierUnavailable(req.user.id, 'Courier marked themselves offline');
+    }
 
     res.status(HTTP_STATUS.OK).json({
       success: true,
@@ -4582,6 +5120,7 @@ exports.getLastDeliveryLocation = async (req, res) => {
 };
 
 module.exports = exports;
+module.exports.markCourierUnavailable = markCourierUnavailable;
 module.exports._internal = {
   effectiveStatus,
   serializeDelivery,
@@ -4597,4 +5136,5 @@ module.exports._internal = {
   assignCourierForIssue,
   moveDelivery,
   findOrderByIdentifier,
+  removeClosedDeliveries,
 };

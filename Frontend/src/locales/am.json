@@ -1095,6 +1095,8 @@
   "error_order_not_found": "ትዕዛዝ አልተገኘም።",
   "error_payment_failed": "ክፍያው አልተሳካም። እባክዎ እንደገና ይሞክሩ።",
   "error_phone_exists": "በዚህ ስልክ ቁጥር መለያ አስቀድሞ አለ።",
+  "error_username_exists": "በዚህ የተጠቃሚ ስም መለያ አስቀድሞ አለ።",
+  "error_user_exists": "በዚህ ኢሜይል፣ ስልክ ወይም የተጠቃሚ ስም መለያ አስቀድሞ አለ።",
   "error_print_receipt": "ደረሰኝ መታተም አልተሳካም",
   "error_process_cancellation": "ስረዛ ማስኬድ አልተሳካም",
   "error_process_refund": "ተመላሽ ማድረግ አልተሳካም",

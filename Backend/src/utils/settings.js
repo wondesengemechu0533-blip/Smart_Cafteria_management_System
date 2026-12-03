@@ -93,13 +93,6 @@ const DEFAULT_SETTINGS = [
     label: 'ETA Buffer (minutes)',
   },
   {
-    key: 'delivery_max_active_per_staff',
-    value: 5,
-    type: 'number',
-    group: 'delivery',
-    label: 'Max Active Deliveries per Staff',
-  },
-  {
     key: 'delivery_allow_customer_cancel',
     value: true,
     type: 'boolean',

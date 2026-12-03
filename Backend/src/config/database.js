@@ -218,9 +218,23 @@ const attachConnectionLogging = () => {
   });
 };
 
+const shouldAllowStartupWithoutDb = () => {
+  if (process.env.ALLOW_STARTUP_WITHOUT_DB === 'true' || process.env.SKIP_DB_STARTUP === 'true') {
+    return true;
+  }
+
+  return process.env.NODE_ENV !== 'production';
+};
+
 const connectDatabase = async () => {
   const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
-  if (!uri) throw new Error('MONGODB_URI is not configured');
+  if (!uri) {
+    if (shouldAllowStartupWithoutDb()) {
+      console.warn('⚠️  MONGODB_URI is not configured — continuing startup in offline mode. Mongo-backed endpoints will fail until the database is configured.');
+      return false;
+    }
+    throw new Error('MONGODB_URI is not configured');
+  }
 
   const options = {
     serverSelectionTimeoutMS: 5000,
@@ -333,6 +347,11 @@ const connectDatabase = async () => {
   }
 
   const message = lastError && lastError.message ? lastError.message : 'MongoDB connection failed';
+  if (shouldAllowStartupWithoutDb()) {
+    console.warn(`⚠️  MongoDB unavailable (${message}); continuing startup in offline mode. Mongo-backed routes will respond with database errors until the connection is restored.`);
+    return false;
+  }
+
   if (isDns) printDnsHints();
   else if (isAuthFailure(message)) printAuthHints();
   else printConnectionHints(message);

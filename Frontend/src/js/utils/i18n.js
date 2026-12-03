@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Smart Cafeteria Ordering System
  * Unified Global Bilingual (English & Amharic) i18n Engine
  * - Single source of truth for ALL pages
@@ -236,6 +236,8 @@ export const translations = {
     error_invalid_credentials: 'Invalid email or password.',
     error_email_exists: 'An account with this email already exists.',
     error_phone_exists: 'An account with this phone number already exists.',
+    error_username_exists: 'An account with this username already exists.',
+    error_user_exists: 'An account with this email, phone, or username already exists.',
     manager_dashboard_page_title: 'Manager Dashboard - Smart Cafeteria',
     manager_dashboard_overview: 'Manager Overview',
     manager_total_orders: 'Total Orders',
@@ -1672,7 +1674,6 @@ issue_title_details: 'Issue Details',
     delivery_stat_ready: 'Ready for Pickup',
     // Unassigned, kitchen-ready orders that any eligible rider can claim.
     delivery_stat_available: 'Ready to Claim',
-    delivery_stat_assigned_me: 'Assigned to Me',
     delivery_stat_total: 'Total Delivered',
     delivery_stat_today: 'Delivered Today',
     delivery_stat_collected: 'Collected (All Time)',
@@ -1693,6 +1694,7 @@ issue_title_details: 'Issue Details',
     delivery_stat_completed_past: 'Completed',
     delivery_filter_past: 'Completed',
     delivery_empty_past: 'No completed deliveries yet.',
+    delivery_empty_claimable: 'No claimable orders right now.',
     delivery_empty_ready: 'Nothing is ready for pickup right now.',
     delivery_empty_picked: 'No deliveries have been picked up yet.',
     delivery_empty_out: 'No deliveries are out for delivery right now.',
@@ -1791,7 +1793,6 @@ issue_title_details: 'Issue Details',
     delivery_decline: 'Decline',
     delivery_declined: 'Declined',
     delivery_pick_up: 'Pick Up',
-    delivery_waiting_kitchen: 'Waiting for Kitchen',
     delivery_start_delivery: 'Start Delivery',
     delivery_mark_arrived: 'Mark Arrived',
     delivery_mark_delivered: 'Mark Delivered',
@@ -2485,6 +2486,8 @@ issue_title_details: 'Issue Details',
     error_invalid_credentials: 'የኢሜይል ወይም የይለፍ ቃል የተሳሳተ ነው።',
     error_email_exists: 'በዚህ ኢሜይል መለያ አስቀድሞ አለ።',
     error_phone_exists: 'በዚህ ስልክ ቁጥር መለያ አስቀድሞ አለ።',
+    error_username_exists: 'በዚህ የተጠቃሚ ስም መለያ አስቀድሞ አለ።',
+    error_user_exists: 'በዚህ ኢሜይል፣ ስልክ ወይም የተጠቃሚ ስም መለያ አስቀድሞ አለ።',
     manager_dashboard_page_title: 'የሥራ አስኪያጅ ዳሽቦርድ - ስማርት ካፌቴሪያ',
     manager_dashboard_overview: 'የሥራ አስኪያጅ አጠቃላይ እይታ',
     manager_total_orders: 'ጠቅላላ ትዕዛዞች',
@@ -3713,7 +3716,6 @@ issue_title_details: 'የችግር ዝርዝሮች',
     delivery_stat_ready: 'ለመውሰድ ዝግጁ',
     // Unassigned, kitchen-ready orders that any eligible rider can claim.
     delivery_stat_available: 'ለመውሰድ ዝግጁ',
-    delivery_stat_assigned_me: 'ለኔ የተመደበ',
     delivery_stat_total: 'ጠቅላላ የተላለፉ',
     delivery_stat_today: 'ዛሬ የተላለፉ',
     delivery_stat_collected: 'የተሰበሰቡ (በሙሉ ጊዜ)',
@@ -3762,6 +3764,7 @@ issue_title_details: 'የችግር ዝርዝሮች',
     delivery_stat_completed_past: 'ተጠናቋል',
     delivery_filter_past: 'ተጠናቋል',
     delivery_empty_past: 'እስካሁን የተጠናቀቁ ማድረሶች የለም።',
+    delivery_empty_claimable: 'አሁን ለመውሰድ የሚቻሉ ትዕዛዞች የሉም።',
     delivery_empty_ready: 'አሁን ለመውረስ የዝግጁ ምርት የለም።',
     delivery_empty_picked: 'እስካሁን የተወሰዱ ማድረሶች የለም።',
     delivery_empty_out: 'አሁን በመንገድ ላይ ያሉ ማድረሶች የለም።',
@@ -3832,7 +3835,6 @@ delivery_profile_update_failed: 'መገለጫ ማዘመን አልተሳካም: '
     delivery_decline: 'ይጨርቁ',
     delivery_declined: 'ተቋርጧል',
     delivery_pick_up: 'ይውሰዱ',
-    delivery_waiting_kitchen: 'በኩሽና ውስጥ ነው',
     delivery_start_delivery: 'ማድረስ ይጀምሩ',
     delivery_mark_arrived: 'ደርሷል',
     delivery_mark_delivered: 'ተላልፏል',
@@ -5346,7 +5348,9 @@ const ERROR_MESSAGE_PATTERNS = [
   { re: /order not found/i, key: 'error_order_not_found' },
   { re: /payment (failed|error)|failed to (initiate|process) payment/i, key: 'error_payment_failed' },
   { re: /invalid (email|password|credentials)|wrong password/i, key: 'error_invalid_credentials' },
-  { re: /already (exists|registered)/i, key: 'error_email_exists' },
+  { re: /phone.*(already|exists|registered)|(already|exists|registered).*phone/i, key: 'error_phone_exists' },
+  { re: /username.*(already|exists|registered)|(already|exists|registered).*username/i, key: 'error_username_exists' },
+  { re: /email.*(already|exists|registered)|(already|exists|registered).*email|an account with this email/i, key: 'error_email_exists' },
   { re: /required|must be|invalid (value|input|format)|validation/i, key: 'error_validation' },
   { re: /too many requests|rate limit/i, key: 'error_too_many_requests' },
   { re: /timed? ?out/i, key: 'error_timeout' },
@@ -5375,8 +5379,10 @@ export function translateErrorMessage(message, code) {
   const t = translations[lang] || translations.en;
   const codeNorm = normalizeErrorCode(code);
   if (codeNorm) {
-    const codeKey = 'error_' + codeNorm;
+    const codeKey = 'error_' + codeNorm.toLowerCase();
     if (t[codeKey] || translations.en[codeKey]) return getText(codeKey);
+    const codeKeyUpper = 'error_' + codeNorm;
+    if (t[codeKeyUpper] || translations.en[codeKeyUpper]) return getText(codeKeyUpper);
     if (t[codeNorm] || translations.en[codeNorm]) return getText(codeNorm);
     if (STATUS_CODE_TO_KEY[codeNorm]) return getText(STATUS_CODE_TO_KEY[codeNorm]);
   }

@@ -49,6 +49,7 @@ function sanitizeUser(user) {
     name: user.name,
     email: user.email,
     phone: user.phone,
+    username: user.username || null,
     role: normalizeRole(user.role) || user.role,
     cafeteriaId: user.cafeteriaId || null,
     balance: user.balance,
@@ -235,14 +236,18 @@ async function createUserRecord(req, payload) {
 
   const existingUser = await User.findOne(clash);
   if (existingUser) {
+    const isEmail = existingUser.email === email.toLowerCase();
+    const isPhone = existingUser.phone === phone;
     const error = new Error(
-      existingUser.email === email.toLowerCase()
+      isEmail
         ? 'User with this email already exists'
-        : existingUser.phone === phone
+        : isPhone
           ? 'User with this phone already exists'
           : 'User with this username already exists'
     );
     error.statusCode = HTTP_STATUS.CONFLICT;
+    error.code = isEmail ? 'EMAIL_EXISTS' : isPhone ? 'PHONE_EXISTS' : 'USERNAME_EXISTS';
+    error.errorField = isEmail ? 'email' : isPhone ? 'phone' : 'username';
     throw error;
   }
 
@@ -255,7 +260,7 @@ async function createUserRecord(req, payload) {
     name: name.trim(),
     email: email.toLowerCase(),
     phone,
-    username: normalizedUsername || undefined,
+    ...(normalizedUsername ? { username: normalizedUsername } : {}),
     password,
     role: normalizedRole,
     cafeteriaId: resolvedCafeteriaId,
@@ -282,13 +287,38 @@ async function createUserRecord(req, payload) {
  */
 function respondToCreateUserError(res, error, logLabel) {
   if (error.statusCode) {
-    return res.status(error.statusCode).json({ success: false, error: error.message });
+    return res.status(error.statusCode).json({
+      success: false,
+      error: error.message,
+      code: error.code,
+      errorField: error.errorField,
+    });
   }
   console.error(`❌ ${logLabel} Error:`, error);
   if (error.code === 11000) {
+    const field = error.keyValue
+      ? Object.keys(error.keyValue)[0]
+      : error.keyPattern
+        ? Object.keys(error.keyPattern)[0]
+        : null;
+    if (field === 'phone') {
+      return res
+        .status(HTTP_STATUS.CONFLICT)
+        .json({ success: false, error: 'User with this phone already exists', code: 'PHONE_EXISTS', errorField: 'phone' });
+    }
+    if (field === 'username') {
+      return res
+        .status(HTTP_STATUS.CONFLICT)
+        .json({ success: false, error: 'User with this username already exists', code: 'USERNAME_EXISTS', errorField: 'username' });
+    }
+    if (field === 'email') {
+      return res
+        .status(HTTP_STATUS.CONFLICT)
+        .json({ success: false, error: 'User with this email already exists', code: 'EMAIL_EXISTS', errorField: 'email' });
+    }
     return res
       .status(HTTP_STATUS.CONFLICT)
-      .json({ success: false, error: 'User with this email, phone or username already exists' });
+      .json({ success: false, error: 'User with this email, phone or username already exists', code: 'USER_EXISTS' });
   }
   if (error.name === 'ValidationError') {
     const first = Object.values(error.errors || {})[0];
@@ -410,7 +440,16 @@ exports.updateUser = async (req, res) => {
     }
 
     if (username !== undefined) {
-      user.username = username || undefined;
+      const normalizedUsername = username ? String(username).trim() : null;
+      if (normalizedUsername) {
+        const existing = await User.findOne({ username: normalizedUsername, _id: { $ne: user._id } });
+        if (existing) {
+          return res.status(HTTP_STATUS.CONFLICT).json({ success: false, error: 'User with this username already exists', code: 'USERNAME_EXISTS', errorField: 'username' });
+        }
+        user.username = normalizedUsername;
+      } else {
+        user.username = undefined;
+      }
     }
 
     if (status !== undefined) {
@@ -505,12 +544,32 @@ exports.updateUser = async (req, res) => {
   } catch (error) {
     console.error('❌ Update User Error:', error);
     if (error.statusCode && error.message) {
-      return res.status(error.statusCode).json({ success: false, error: error.message });
+      return res.status(error.statusCode).json({ success: false, error: error.message, code: error.code, errorField: error.errorField });
     }
     if (error.code === 11000) {
+      const field = error.keyValue
+        ? Object.keys(error.keyValue)[0]
+        : error.keyPattern
+          ? Object.keys(error.keyPattern)[0]
+          : null;
+      if (field === 'phone') {
+        return res
+          .status(HTTP_STATUS.CONFLICT)
+          .json({ success: false, error: 'User with this phone already exists', code: 'PHONE_EXISTS', errorField: 'phone' });
+      }
+      if (field === 'username') {
+        return res
+          .status(HTTP_STATUS.CONFLICT)
+          .json({ success: false, error: 'User with this username already exists', code: 'USERNAME_EXISTS', errorField: 'username' });
+      }
+      if (field === 'email') {
+        return res
+          .status(HTTP_STATUS.CONFLICT)
+          .json({ success: false, error: 'User with this email already exists', code: 'EMAIL_EXISTS', errorField: 'email' });
+      }
       return res
         .status(HTTP_STATUS.CONFLICT)
-        .json({ success: false, error: 'User with this email or phone already exists' });
+        .json({ success: false, error: 'User with this email or phone already exists', code: 'USER_EXISTS' });
     }
     res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ success: false, error: MESSAGES.SERVER_ERROR });
   }

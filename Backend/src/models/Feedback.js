@@ -39,8 +39,16 @@ const FeedbackSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'RESOLVED', 'ARCHIVED'],
+      enum: ['PENDING', 'REVIEWED', 'RESOLVED', 'ARCHIVED'],
       default: 'PENDING',
+    },
+    // Stable client-generated key makes a retried POST return the original
+    // record instead of inserting a duplicate after a lost response.
+    submissionKey: {
+      type: String,
+      trim: true,
+      maxlength: 128,
+      select: false,
     },
     isRead: {
       type: Boolean,
@@ -76,5 +84,14 @@ const FeedbackSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+FeedbackSchema.index(
+  { userId: 1, submissionKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { submissionKey: { $type: 'string' } },
+  }
+);
+FeedbackSchema.index({ userId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Feedback', FeedbackSchema);
